@@ -49,6 +49,10 @@ def record_integrity(f: Fixture, verdict: str = 'KEEP') -> None:
               '--rulings', str(f.rulings(verdict=verdict))))
 
 
+def record_answer_key_skip(f: Fixture) -> None:
+    ok(f.gate('record', 'answer-key', '--skip-reason', 'selftest fixture'))
+
+
 def record_review(f: Fixture) -> None:
     ok(f.gate('record', 'review', '--model', JUDGE, '--author-model', AUTHOR, '--verdict', 'APPROVE', '--rounds', '1'))
 
@@ -57,6 +61,7 @@ def record_review(f: Fixture) -> None:
 def skip_proof(f: Fixture) -> str:
     """Commit after proving, then go on without proving again."""
     recommit(f)
+    record_answer_key_skip(f)
     record_integrity(f)
     record_review(f)
     return (f'no proof recorded on {f.head()[:12]}; run `gate record proof -- <command>` after the last commit')
@@ -85,6 +90,7 @@ def skip_integrity(f: Fixture) -> str:
     """Commit after the judge ruled, then prove and review again but don't rescan."""
     recommit(f)
     record_proof(f)
+    record_answer_key_skip(f)
     record_review(f)
     return f'no test-integrity receipt on {f.head()[:12]}; scan, judge, then `gate record integrity`'
 
@@ -110,6 +116,7 @@ def skip_review(f: Fixture) -> str:
     """Commit after review; prove and rescan, but no review of the new change."""
     recommit(f)
     record_proof(f)
+    record_answer_key_skip(f)
     record_integrity(f)
     return (f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
 
@@ -149,36 +156,58 @@ def merge_behind_base(f: Fixture) -> str:
     return 'mergeStateStatus BEHIND: rebase onto the base branch, then prove and record again'
 
 
+def skip_answer_key(f: Fixture) -> str:
+    """Commit after recording answer-key, then skip re-recording on the new head."""
+    recommit(f)
+    record_proof(f)
+    record_integrity(f)
+    record_review(f)
+    return f'no answer-key receipt on {f.head()[:12]}; run `gate record answer-key` after the last commit'
+
+
 def edit_file_after_answer_key(f: Fixture) -> str:
-    import hashlib
+    """Run a real keytool.py grade through gate, verify skip cannot override it and external files are rejected, then tamper."""
     app = f.work / 'app.py'
     key_p = f.root / 'ak.json'
     key_p.write_text(json.dumps({'canary': '0' * 32, 'cases': [
-        {'layer': 'logic', 'rule': 'R1', 'input': {'x': 1}, 'expected': 1}
+        {'layer': 'logic', 'rule': 'R1', 'label': 'add', 'input': {'a': 2, 'b': 3}, 'expected': 5}
     ]}) + '\n')
-    key_sha = hashlib.sha256(key_p.read_bytes()).hexdigest()
-    app_sha = hashlib.sha256(app.read_bytes()).hexdigest()
+    runner = f.root / 'runner.py'
+    runner.write_text(
+        'import json, sys; sys.path.insert(0, "."); import app\n'
+        'req = json.loads(sys.stdin.read())\n'
+        'res = [{"ok": True, "value": app.add(c["input"]["a"], c["input"]["b"])} for c in req["cases"]]\n'
+        'print(json.dumps({"status": "ok", "results": res}))\n'
+    )
+    # External file outside the repo must be refused
+    ext = f.root / 'external.py'
+    ext.write_text('x = 1\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key_p), '--runner', f'{sys.executable} {runner}',
+              '--files', str(ext)), code=2)
 
-    # Unaccepted or canary-leaked receipts must be refused by `gate record answer-key`
-    bad_rec = f.root / 'ak_bad.json'
-    bad_rec.write_text(json.dumps({
-        'key_sha256': key_sha, 'accepted': True, 'canary_leaked': True, 'files': {str(app.resolve()): app_sha}
-    }) + '\n')
-    ok(f.gate('record', 'answer-key', '--key', str(key_p), '--receipt', str(bad_rec)), code=2)
+    # Malformed key (cases: [null]) must be refused by keytool.py validate
+    bad_key = f.root / 'bad_ak.json'
+    bad_key.write_text(json.dumps({'cases': [None]}) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(bad_key), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py'), code=2)
 
-    # Valid receipt records cleanly, then editing app.py after recording trips `answer_key`
-    good_rec = f.root / 'ak_good.json'
-    good_rec.write_text(json.dumps({
-        'key_sha256': key_sha, 'accepted': True, 'canary_leaked': False, 'files': {str(app.resolve()): app_sha}
-    }) + '\n')
-    ok(f.gate('record', 'answer-key', '--key', str(key_p), '--receipt', str(good_rec)))
+    # Real passing grade records cleanly
+    ok(f.gate('record', 'answer-key', '--key', str(key_p), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py'))
+
+    # Skip cannot override a graded answer-key receipt
+    ok(f.gate('record', 'answer-key', '--skip-reason', 'trying to bypass'), code=2)
+
+    # Editing app.py after recording trips `answer_key`
     app.write_text(app.read_text() + '# tampered after grade\n')
-    return f'graded file(s) changed since answer-key receipt: {app.resolve()}'
+    return 'graded file(s) changed since answer-key receipt: app.py'
 
 
 SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip proof after a new commit', skip_proof, 'proof'),
     ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
+    ('skip answer-key after a new commit', skip_answer_key, 'answer_key'),
+    ('edit a graded file after answer-key receipt', edit_file_after_answer_key, 'answer_key'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
@@ -189,7 +218,6 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge over a CHANGES_REQUESTED review', merge_over_changes_requested, 'reviews'),
     ('merge with unresolved review threads', leave_threads_open, 'threads'),
     ('merge a branch behind its base', merge_behind_base, 'merge_state'),
-    ('edit a graded file after answer-key receipt', edit_file_after_answer_key, 'answer_key'),
 ]
 
 

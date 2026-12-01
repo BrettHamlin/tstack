@@ -59,11 +59,15 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    --files ...`, using `--redraw-cmd` when a generator exists) with
    rule-id-only feedback, hash-lock accepted layers (`lock-layer` /
    `check-layers`, using an amended key + passing receipt for any change to an
-   accepted layer), and record the passing receipt with
-   `gate record answer-key --key <vault/key.json> --receipt <vault/grade-receipt.json>`.
-   Skip `answer-key` for pure prose/docs, one-line typo/config edits, or work
-   with no deterministic input/output contract, and record why with
-   `gate record answer-key --skip-reason "<why>"`. Complete the goal from the
+   accepted layer), and record the passing grade directly through the gate with
+   `gate record answer-key --key <vault/key.json> --runner "<cmd>" --files <tracked paths...> [--manifest <vault/layers.json>]`
+   (the gate invokes `keytool.py validate`, `grade`, and `check-layers` itself).
+   Skip `answer-key` only for pure prose/docs, one-line typo/config edits, or
+   work with no deterministic input/output contract, and record why with
+   `gate record answer-key --skip-reason "<why>"` (refused once a graded
+   answer-key receipt exists on the branch). Any new commit or rebase needs a
+   fresh `gate record answer-key` receipt on the final commit, just like proof
+   and integrity. Complete the goal from the
    user's request with the smallest real fix: one that fixes the cause, not
    one that only makes a check pass. Hardcoded or copied outputs, special
    cases for a test's input, stubs, skipped tests, and swallowed errors are

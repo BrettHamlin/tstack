@@ -2,7 +2,7 @@
 """gate: full-send's merge gate as a tool, so a skipped, stale or faked step blocks the merge.
 
   gate record proof -- <command...>
-  gate record answer-key (--key FILE --receipt FILE | --skip-reason TEXT)
+  gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
@@ -32,7 +32,7 @@ command's own exit code), 2 bad input or a refused receipt.
 
 Environment: TSTACK_GH (the gh command, default `gh`), TSTACK_TEST_INTEGRITY_SCAN
 (default: test-integrity/scan.py beside this skill, then under ~/.claude/skills, ~/.codex/skills
-or ~/.agents/skills).
+or ~/.agents/skills), TSTACK_ANSWER_KEY_TOOL (default: answer-key/keytool.py in the same places).
 """
 from __future__ import annotations
 
@@ -152,6 +152,35 @@ def append_receipt(kind: str, data: Json) -> None:
     path.with_suffix('.tip').write_text(line_sha(line) + '\n')
 
 
+def keytool_script() -> str:
+    candidates = [os.environ['TSTACK_ANSWER_KEY_TOOL']] if os.environ.get('TSTACK_ANSWER_KEY_TOOL') else [
+        str(Path(__file__).resolve().parents[2] / 'answer-key' / 'keytool.py'),
+        *(str(Path.home() / d / 'skills/answer-key/keytool.py') for d in ('.claude', '.codex', '.agents'))]
+    script = next((c for c in candidates if Path(c).is_file()), None)
+    if script is None:
+        die(f'answer-key tool not found (looked in {", ".join(candidates)}); install the answer-key skill '
+            'or set TSTACK_ANSWER_KEY_TOOL to its keytool.py')
+    return script
+
+
+def _verify_tracked_files(file_args: list[str]) -> dict[str, str]:
+    """Verify every file resolves inside the repo root and is tracked in HEAD; return {rel_path: sha256}."""
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    out: dict[str, str] = {}
+    for fp in file_args:
+        p = Path(fp).resolve()
+        try:
+            rel = str(p.relative_to(repo_root))
+        except ValueError:
+            die(f'graded file {fp!r} is outside the current repository ({repo_root})')
+        if not p.is_file():
+            die(f'graded file missing: {rel}')
+        if run(['git', 'ls-files', '--error-unmatch', '--', rel]).returncode != 0:
+            die(f'graded file {rel!r} is not tracked in git')
+        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
 def scan(base: str) -> list[str]:
     # The env var, then test-integrity installed beside this skill, then the usual skills folders.
     candidates = [os.environ['TSTACK_TEST_INTEGRITY_SCAN']] if os.environ.get('TSTACK_TEST_INTEGRITY_SCAN') else [
@@ -203,47 +232,58 @@ def cmd_record(args: argparse.Namespace) -> int:
         return proc.returncode
     if args.step == 'answer-key':
         require_clean('answer-key')
+        existing, chain_err = read_receipts()
+        if chain_err:
+            die(chain_err)
+        has_graded = any(r.get('kind') == 'answer_key' for r in existing)
         if args.skip_reason:
-            if args.key or args.receipt:
-                die('pass either --skip-reason or both --key and --receipt, not both')
+            if args.key or args.runner or args.files or args.manifest or args.redraw_cmd:
+                die('pass either --skip-reason or --key/--runner/--files, not both')
+            if has_graded:
+                die('cannot record --skip-reason on a branch that already has a graded answer-key receipt')
             reason = args.skip_reason.strip()
             if not reason:
                 die('--skip-reason must be non-empty')
             append_receipt('answer_key_skip', {'reason': reason})
             return 0
-        if not (args.key and args.receipt):
-            die('usage: gate record answer-key --key FILE --receipt FILE (or --skip-reason TEXT)')
-        key_p, rec_p = Path(args.key), Path(args.receipt)
+        if not (args.key and args.runner and args.files):
+            die('usage: gate record answer-key --key FILE --runner CMD --files PATH... [--manifest FILE] (or --skip-reason TEXT)')
+        key_p = Path(args.key).resolve()
+        if not key_p.is_file():
+            die(f'locked answer-key not found: {args.key}')
+        tracked_files = _verify_tracked_files(args.files)
+        kt = keytool_script()
+        vproc = run([sys.executable, kt, 'validate', '--key', str(key_p), '--json'])
+        if vproc.returncode != 0:
+            die(f'answer-key validation failed: {vproc.stderr.strip() or vproc.stdout.strip()}')
+        grade_cmd = [sys.executable, kt, 'grade', '--key', str(key_p), '--runner', args.runner,
+                     '--attempt', str(args.attempt), '--files', *args.files, '--json']
+        if args.redraw_cmd:
+            grade_cmd += ['--redraw-cmd', args.redraw_cmd]
+        gproc = run(grade_cmd)
+        if gproc.returncode != 0:
+            die(f'answer-key grade failed (exit {gproc.returncode}): {gproc.stderr.strip() or gproc.stdout.strip()}', 1)
         try:
-            key_data = json.loads(key_p.read_text())
-            rec_data = json.loads(rec_p.read_text())
-        except Exception as exc:
-            die(f'cannot read answer-key or receipt: {exc}')
-        if not isinstance(key_data, dict) or not isinstance(key_data.get('cases'), list) or not key_data['cases']:
-            die('locked answer-key has no cases')
-        key_sha = hashlib.sha256(key_p.read_bytes()).hexdigest()
-        if not isinstance(rec_data, dict) or rec_data.get('accepted') is not True:
-            die('answer-key grade receipt is not accepted')
-        if rec_data.get('canary_leaked') is not False:
-            die('answer-key grade receipt reports a canary leak; stop and escalate')
-        if rec_data.get('key_sha256') != key_sha:
-            die('answer-key grade receipt key_sha256 does not match the locked key')
-        rec_files = rec_data.get('files')
-        if not isinstance(rec_files, dict) or not rec_files:
-            die('answer-key grade receipt has no bound file hashes; run keytool.py grade with --files')
-        for fp, expected_sha in rec_files.items():
-            p = Path(fp)
-            if not p.is_file():
-                die(f'graded file missing: {fp}')
-            if hashlib.sha256(p.read_bytes()).hexdigest() != expected_sha:
-                die(f'graded file changed since answer-key grade: {fp}')
+            rec_data = json.loads(gproc.stdout)
+        except ValueError:
+            die(f'answer-key grade returned invalid JSON: {gproc.stdout[:200]}')
+        if rec_data.get('accepted') is not True or rec_data.get('canary_leaked') is not False:
+            die('answer-key grade did not accept cleanly or reported a canary leak', 1)
+        manifest_str = ''
+        if args.manifest:
+            mp = Path(args.manifest).resolve()
+            cproc = run([sys.executable, kt, 'check-layers', '--manifest', str(mp), '--json'])
+            if cproc.returncode != 0:
+                die(f'accepted-layer check failed: {cproc.stderr.strip() or cproc.stdout.strip()}', 1)
+            manifest_str = str(mp)
         append_receipt('answer_key', {
-            'key_sha256': key_sha,
+            'key_sha256': rec_data['key_sha256'],
             'cases_sha256': rec_data.get('cases_sha256', ''),
-            'attempt': rec_data.get('attempt', 0),
+            'attempt': rec_data.get('attempt', args.attempt),
             'accepted': True,
             'canary_leaked': False,
-            'files': rec_files,
+            'files': tracked_files,
+            'manifest': manifest_str,
         })
         return 0
     if args.step == 'integrity':
@@ -352,19 +392,38 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     else:
         add('proof', True, f'{len(latest)} command(s) passed on {head[:12]}{drops}')
 
-    # Answer-key (when recorded on this head): re-verify bound files and canary state.
+    # Answer-key: explicit disposition required on HEAD; skips cannot override an earlier graded receipt.
+    has_any_graded = any(r.get('kind') == 'answer_key' for r in receipts) if chain_err is None else False
     ak_recs = [r for r in on_head if r['kind'] in ('answer_key', 'answer_key_skip')]
-    if ak_recs:
+    if not ak_recs:
+        add('answer_key', False, f'no answer-key receipt on {head[:12]}; run `gate record answer-key` after the last commit')
+    else:
         ak = ak_recs[-1]
         if ak['kind'] == 'answer_key_skip':
-            add('answer_key', True, f'skipped ({ak["reason"]})')
+            if has_any_graded:
+                add('answer_key', False, 'skip cannot override an earlier graded answer-key receipt on this branch')
+            else:
+                add('answer_key', True, f'skipped ({ak["reason"]})')
         elif ak.get('canary_leaked') is not False or ak.get('accepted') is not True:
             add('answer_key', False, 'answer-key receipt is not accepted or reports a canary leak')
         else:
-            changed = [fp for fp, sha in (ak.get('files') or {}).items()
-                       if not Path(fp).is_file() or hashlib.sha256(Path(fp).read_bytes()).hexdigest() != sha]
+            repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+            changed = [rel for rel, sha in (ak.get('files') or {}).items()
+                       if not (repo_root / rel).is_file()
+                       or hashlib.sha256((repo_root / rel).read_bytes()).hexdigest() != sha]
+            manifest_err = ''
+            if ak.get('manifest'):
+                mp = Path(ak['manifest'])
+                if not mp.is_file():
+                    manifest_err = f'layer manifest missing: {mp}'
+                else:
+                    cproc = run([sys.executable, keytool_script(), 'check-layers', '--manifest', str(mp), '--json'])
+                    if cproc.returncode != 0:
+                        manifest_err = f'accepted-layer check failed: {cproc.stderr.strip() or cproc.stdout.strip()}'
             if changed:
                 add('answer_key', False, f'graded file(s) changed since answer-key receipt: {", ".join(changed)}')
+            elif manifest_err:
+                add('answer_key', False, manifest_err)
             else:
                 add('answer_key', True, f'key {ak["key_sha256"][:12]} passed ({len(ak.get("files") or {})} file(s) verified)')
 
@@ -554,10 +613,14 @@ def main(argv: list[str] | None = None) -> int:
     rp = rsub.add_parser('proof', help='run a proof command and record its result')
     rp.add_argument('command', nargs=argparse.REMAINDER,
                     help='the command and its arguments, run without a shell; wrap pipes, && or VAR=x in `sh -c "..."`')
-    ra = rsub.add_parser('answer-key', help='record a passing answer-key grade receipt (or skip reason)')
+    ra = rsub.add_parser('answer-key', help='run keytool.py grade and record a passing answer-key receipt (or skip reason)')
     ra.add_argument('--key', help='path to the locked answer-key JSON in the vault')
-    ra.add_argument('--receipt', help='path to the passing keytool.py grade receipt JSON')
-    ra.add_argument('--skip-reason', help='why answer-key was skipped for this change')
+    ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py grade')
+    ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')
+    ra.add_argument('--manifest', help='optional layers.json manifest verified via keytool.py check-layers')
+    ra.add_argument('--redraw-cmd', help='optional redraw generator command passed to keytool.py grade')
+    ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py grade')
+    ra.add_argument('--skip-reason', help='why answer-key was skipped (refused if a graded receipt already exists)')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
     ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')
