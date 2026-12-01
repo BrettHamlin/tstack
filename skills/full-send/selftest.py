@@ -237,6 +237,14 @@ def drop_or_empty_layer_manifest(f: Fixture) -> str:
          '--key', str(key1), '--receipt', str(rec1), '--files', str(app)],
         cwd=f.work, capture_output=True, text=True,
     ))
+    # Forging a new layer's layer_cases_sha256 before the first recording must be refused
+    forged = json.loads(manifest.read_text())
+    forged['layers']['logic']['layer_cases_sha256'] = 'f' * 64
+    forged_manifest = f.root / 'forged_layers.json'
+    forged_manifest.write_text(json.dumps(forged) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py', '--manifest', str(forged_manifest)), code=1)
+
     ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
               '--files', 'app.py', '--manifest', str(manifest)))
 
