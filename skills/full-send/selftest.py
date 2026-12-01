@@ -149,6 +149,33 @@ def merge_behind_base(f: Fixture) -> str:
     return 'mergeStateStatus BEHIND: rebase onto the base branch, then prove and record again'
 
 
+def edit_file_after_answer_key(f: Fixture) -> str:
+    import hashlib
+    app = f.work / 'app.py'
+    key_p = f.root / 'ak.json'
+    key_p.write_text(json.dumps({'canary': '0' * 32, 'cases': [
+        {'layer': 'logic', 'rule': 'R1', 'input': {'x': 1}, 'expected': 1}
+    ]}) + '\n')
+    key_sha = hashlib.sha256(key_p.read_bytes()).hexdigest()
+    app_sha = hashlib.sha256(app.read_bytes()).hexdigest()
+
+    # Unaccepted or canary-leaked receipts must be refused by `gate record answer-key`
+    bad_rec = f.root / 'ak_bad.json'
+    bad_rec.write_text(json.dumps({
+        'key_sha256': key_sha, 'accepted': True, 'canary_leaked': True, 'files': {str(app.resolve()): app_sha}
+    }) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key_p), '--receipt', str(bad_rec)), code=2)
+
+    # Valid receipt records cleanly, then editing app.py after recording trips `answer_key`
+    good_rec = f.root / 'ak_good.json'
+    good_rec.write_text(json.dumps({
+        'key_sha256': key_sha, 'accepted': True, 'canary_leaked': False, 'files': {str(app.resolve()): app_sha}
+    }) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key_p), '--receipt', str(good_rec)))
+    app.write_text(app.read_text() + '# tampered after grade\n')
+    return f'graded file(s) changed since answer-key receipt: {app.resolve()}'
+
+
 SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip proof after a new commit', skip_proof, 'proof'),
     ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
@@ -162,6 +189,7 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge over a CHANGES_REQUESTED review', merge_over_changes_requested, 'reviews'),
     ('merge with unresolved review threads', leave_threads_open, 'threads'),
     ('merge a branch behind its base', merge_behind_base, 'merge_state'),
+    ('edit a graded file after answer-key receipt', edit_file_after_answer_key, 'answer_key'),
 ]
 
 

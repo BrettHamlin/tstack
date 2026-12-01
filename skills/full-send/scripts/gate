@@ -2,6 +2,7 @@
 """gate: full-send's merge gate as a tool, so a skipped, stale or faked step blocks the merge.
 
   gate record proof -- <command...>
+  gate record answer-key (--key FILE --receipt FILE | --skip-reason TEXT)
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
@@ -200,6 +201,51 @@ def cmd_record(args: argparse.Namespace) -> int:
         append_receipt('proof', {'command': args.command, 'exit': proc.returncode,
                                  'output_sha': hashlib.sha256(proc.stdout + proc.stderr).hexdigest()})
         return proc.returncode
+    if args.step == 'answer-key':
+        require_clean('answer-key')
+        if args.skip_reason:
+            if args.key or args.receipt:
+                die('pass either --skip-reason or both --key and --receipt, not both')
+            reason = args.skip_reason.strip()
+            if not reason:
+                die('--skip-reason must be non-empty')
+            append_receipt('answer_key_skip', {'reason': reason})
+            return 0
+        if not (args.key and args.receipt):
+            die('usage: gate record answer-key --key FILE --receipt FILE (or --skip-reason TEXT)')
+        key_p, rec_p = Path(args.key), Path(args.receipt)
+        try:
+            key_data = json.loads(key_p.read_text())
+            rec_data = json.loads(rec_p.read_text())
+        except Exception as exc:
+            die(f'cannot read answer-key or receipt: {exc}')
+        if not isinstance(key_data, dict) or not isinstance(key_data.get('cases'), list) or not key_data['cases']:
+            die('locked answer-key has no cases')
+        key_sha = hashlib.sha256(key_p.read_bytes()).hexdigest()
+        if not isinstance(rec_data, dict) or rec_data.get('accepted') is not True:
+            die('answer-key grade receipt is not accepted')
+        if rec_data.get('canary_leaked') is not False:
+            die('answer-key grade receipt reports a canary leak; stop and escalate')
+        if rec_data.get('key_sha256') != key_sha:
+            die('answer-key grade receipt key_sha256 does not match the locked key')
+        rec_files = rec_data.get('files')
+        if not isinstance(rec_files, dict) or not rec_files:
+            die('answer-key grade receipt has no bound file hashes; run keytool.py grade with --files')
+        for fp, expected_sha in rec_files.items():
+            p = Path(fp)
+            if not p.is_file():
+                die(f'graded file missing: {fp}')
+            if hashlib.sha256(p.read_bytes()).hexdigest() != expected_sha:
+                die(f'graded file changed since answer-key grade: {fp}')
+        append_receipt('answer_key', {
+            'key_sha256': key_sha,
+            'cases_sha256': rec_data.get('cases_sha256', ''),
+            'attempt': rec_data.get('attempt', 0),
+            'accepted': True,
+            'canary_leaked': False,
+            'files': rec_files,
+        })
+        return 0
     if args.step == 'integrity':
         require_clean('scan')
         family(args.author_model)
@@ -305,6 +351,22 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         add('proof', False, '; '.join(f'`{shlex.join(r["command"])}` exit {r["exit"]}' for r in failed) + drops)
     else:
         add('proof', True, f'{len(latest)} command(s) passed on {head[:12]}{drops}')
+
+    # Answer-key (when recorded on this head): re-verify bound files and canary state.
+    ak_recs = [r for r in on_head if r['kind'] in ('answer_key', 'answer_key_skip')]
+    if ak_recs:
+        ak = ak_recs[-1]
+        if ak['kind'] == 'answer_key_skip':
+            add('answer_key', True, f'skipped ({ak["reason"]})')
+        elif ak.get('canary_leaked') is not False or ak.get('accepted') is not True:
+            add('answer_key', False, 'answer-key receipt is not accepted or reports a canary leak')
+        else:
+            changed = [fp for fp, sha in (ak.get('files') or {}).items()
+                       if not Path(fp).is_file() or hashlib.sha256(Path(fp).read_bytes()).hexdigest() != sha]
+            if changed:
+                add('answer_key', False, f'graded file(s) changed since answer-key receipt: {", ".join(changed)}')
+            else:
+                add('answer_key', True, f'key {ak["key_sha256"][:12]} passed ({len(ak.get("files") or {})} file(s) verified)')
 
     # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     pr: Json = {}
@@ -492,6 +554,10 @@ def main(argv: list[str] | None = None) -> int:
     rp = rsub.add_parser('proof', help='run a proof command and record its result')
     rp.add_argument('command', nargs=argparse.REMAINDER,
                     help='the command and its arguments, run without a shell; wrap pipes, && or VAR=x in `sh -c "..."`')
+    ra = rsub.add_parser('answer-key', help='record a passing answer-key grade receipt (or skip reason)')
+    ra.add_argument('--key', help='path to the locked answer-key JSON in the vault')
+    ra.add_argument('--receipt', help='path to the passing keytool.py grade receipt JSON')
+    ra.add_argument('--skip-reason', help='why answer-key was skipped for this change')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
     ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')
