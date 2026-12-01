@@ -153,12 +153,12 @@ def receipt_lock():
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
-def append_receipt_unlocked(kind: str, data: Json) -> None:
+def append_receipt_unlocked(kind: str, data: Json, *, head: str | None = None) -> None:
     receipts, err = read_receipts()
     if err:
         die(f'{err}. Delete {receipts_path()} and record every step again on the current head.')
     prev = line_sha(json.dumps(receipts[-1], sort_keys=True)) if receipts else None
-    r = {'kind': kind, 'head': git('rev-parse', 'HEAD'), 'at': datetime.now(timezone.utc).isoformat(), 'prev': prev, **data}
+    r = {'kind': kind, 'head': head or git('rev-parse', 'HEAD'), 'at': datetime.now(timezone.utc).isoformat(), 'prev': prev, **data}
     path = receipts_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(r, sort_keys=True)
@@ -377,6 +377,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         key_p = Path(args.key).resolve()
         if not key_p.is_file():
             die(f'locked answer-key not found: {args.key}')
+        start_head = git('rev-parse', 'HEAD')
+        start_receipts_path = receipts_path()
         tracked_files = _verify_tracked_files(args.files)
         kt = keytool_script()
         vproc = run([sys.executable, kt, 'validate', '--key', str(key_p), '--json'])
@@ -397,6 +399,8 @@ def cmd_record(args: argparse.Namespace) -> int:
             die('answer-key grade did not accept cleanly or reported a canary leak', 1)
         with receipt_lock():
             require_clean('answer-key')
+            if git('rev-parse', 'HEAD') != start_head or receipts_path() != start_receipts_path:
+                die('HEAD or branch changed while recording answer-key receipt', 1)
             if _verify_tracked_files(args.files) != tracked_files:
                 die('graded file(s) changed while recording answer-key receipt', 1)
             existing, chain_err = read_receipts()
@@ -430,7 +434,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'files': tracked_files,
                 'manifest': manifest_str,
                 'manifest_layers': new_layers,
-            })
+            }, head=start_head)
         return 0
     if args.step == 'integrity':
         require_clean('scan')
