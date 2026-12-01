@@ -203,11 +203,104 @@ def edit_file_after_answer_key(f: Fixture) -> str:
     return 'graded file(s) changed since answer-key receipt: app.py'
 
 
+def drop_or_empty_layer_manifest(f: Fixture) -> str:
+    """Lock an accepted layer, verify empty/dropped/unverified manifests are refused, allow a real amendment, then empty in place."""
+    import hashlib
+    import os
+    app = f.work / 'app.py'
+    key1 = f.root / 'ak1.json'
+    key1.write_text(json.dumps({'canary': '0' * 32, 'cases': [
+        {'layer': 'logic', 'rule': 'R1', 'label': 'add', 'input': {'a': 2, 'b': 3}, 'expected': 5}
+    ]}) + '\n')
+    runner = f.root / 'runner.py'
+    runner.write_text(
+        'import json, sys; sys.path.insert(0, "."); import app\n'
+        'req = json.loads(sys.stdin.read())\n'
+        'res = [{"ok": True, "value": app.add(c["input"]["a"], c["input"]["b"])} for c in req["cases"]]\n'
+        'print(json.dumps({"status": "ok", "results": res}))\n'
+    )
+    kt = os.environ.get('TSTACK_ANSWER_KEY_TOOL') or next(
+        str(p) for p in [
+            Path(__file__).resolve().parents[1] / 'answer-key' / 'keytool.py',
+            *(Path.home() / d / 'skills/answer-key/keytool.py' for d in ('.claude', '.codex', '.agents')),
+        ] if p.is_file()
+    )
+    rec1 = f.root / 'rec1.json'
+    manifest = f.root / 'layers.json'
+    ok(subprocess.run(
+        [sys.executable, kt, 'grade', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+         '--attempt', '1', '--files', str(app), '--receipt-out', str(rec1)],
+        cwd=f.work, capture_output=True, text=True,
+    ))
+    ok(subprocess.run(
+        [sys.executable, kt, 'lock-layer', '--manifest', str(manifest), '--layer', 'logic',
+         '--key', str(key1), '--receipt', str(rec1), '--files', str(app)],
+        cwd=f.work, capture_output=True, text=True,
+    ))
+    ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py', '--manifest', str(manifest)))
+
+    # Edit, commit, and push the locked file
+    recommit(f)
+    record_proof(f)
+    record_integrity(f)
+    record_review(f)
+
+    # Omitting --manifest carries forward the lock and fails
+    ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py'), code=1)
+
+    # Passing a different empty manifest fails
+    empty_manifest = f.root / 'empty_layers.json'
+    empty_manifest.write_text(json.dumps({'layers': {}}) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py', '--manifest', str(empty_manifest)), code=1)
+
+    # Hand-editing the manifest file digest without changed layer cases fails
+    tampered = json.loads(manifest.read_text())
+    tampered['layers']['logic']['files'][str(app.resolve())] = hashlib.sha256(app.read_bytes()).hexdigest()
+    tampered_manifest = f.root / 'tampered_layers.json'
+    tampered_manifest.write_text(json.dumps(tampered) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py', '--manifest', str(tampered_manifest)), code=1)
+
+    # Emptying the original manifest in place fails
+    saved_manifest = manifest.read_text()
+    manifest.write_text(json.dumps({'layers': {}}) + '\n')
+    ok(f.gate('record', 'answer-key', '--key', str(key1), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py', '--manifest', str(manifest)), code=1)
+    manifest.write_text(saved_manifest)
+
+    # A legitimate amendment with changed cases for `logic` succeeds
+    key2 = f.root / 'ak2.json'
+    key2.write_text(json.dumps({'canary': '1' * 32, 'cases': [
+        {'layer': 'logic', 'rule': 'R1', 'label': 'add_more', 'input': {'a': 10, 'b': 20}, 'expected': 30}
+    ]}) + '\n')
+    rec2 = f.root / 'rec2.json'
+    ok(subprocess.run(
+        [sys.executable, kt, 'grade', '--key', str(key2), '--runner', f'{sys.executable} {runner}',
+         '--attempt', '1', '--files', str(app), '--receipt-out', str(rec2)],
+        cwd=f.work, capture_output=True, text=True,
+    ))
+    ok(subprocess.run(
+        [sys.executable, kt, 'lock-layer', '--manifest', str(manifest), '--layer', 'logic',
+         '--key', str(key2), '--receipt', str(rec2), '--files', str(app), '--amend'],
+        cwd=f.work, capture_output=True, text=True,
+    ))
+    ok(f.gate('record', 'answer-key', '--key', str(key2), '--runner', f'{sys.executable} {runner}',
+              '--files', 'app.py', '--manifest', str(manifest)))
+
+    # Emptying the manifest in place AFTER recording still fails `gate check`
+    manifest.write_text(json.dumps({'layers': {}}) + '\n')
+    return f'layer manifest {manifest.resolve()} changed since answer-key receipt was recorded'
+
+
 SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip proof after a new commit', skip_proof, 'proof'),
     ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
     ('skip answer-key after a new commit', skip_answer_key, 'answer_key'),
     ('edit a graded file after answer-key receipt', edit_file_after_answer_key, 'answer_key'),
+    ('drop or empty an accepted-layer manifest', drop_or_empty_layer_manifest, 'answer_key'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),

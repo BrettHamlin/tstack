@@ -44,6 +44,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -181,6 +182,106 @@ def _verify_tracked_files(file_args: list[str]) -> dict[str, str]:
     return out
 
 
+def _load_manifest_layers(manifest_path: Path, repo_root: Path) -> dict[str, Json]:
+    """Parse an accepted-layer manifest into canonical repo-relative entries."""
+    try:
+        data = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f'cannot read layer manifest {manifest_path}: {e}') from e
+    if not isinstance(data, dict) or not isinstance(data.get('layers'), dict):
+        raise ValueError(f'corrupt layer manifest {manifest_path}: missing layers object')
+    out: dict[str, Json] = {}
+    for layer, info in sorted(data['layers'].items()):
+        if not isinstance(info, dict):
+            raise ValueError(f'corrupt layer manifest {manifest_path}: layer {layer!r} is not an object')
+        key_sha = info.get('key_sha256')
+        layer_cases_sha = info.get('layer_cases_sha256')
+        files_obj = info.get('files')
+        if not isinstance(key_sha, str) or not key_sha or not isinstance(layer_cases_sha, str) or not layer_cases_sha:
+            raise ValueError(f'corrupt layer manifest {manifest_path}: layer {layer!r} missing key/cases digest')
+        if not isinstance(files_obj, dict) or not files_obj:
+            raise ValueError(f'corrupt layer manifest {manifest_path}: layer {layer!r} has no files')
+        rel_files: dict[str, str] = {}
+        for fp, expected_sha in files_obj.items():
+            if not isinstance(expected_sha, str) or not expected_sha:
+                raise ValueError(f'corrupt layer manifest {manifest_path}: invalid digest for {fp!r}')
+            p = Path(fp).resolve()
+            try:
+                rel = str(p.relative_to(repo_root))
+            except ValueError as e:
+                raise ValueError(f'locked file {fp!r} in layer {layer!r} is outside the current repository') from e
+            if not p.is_file():
+                raise ValueError(f'locked file missing in layer {layer!r}: {rel}')
+            if run(['git', '-C', str(repo_root), 'ls-files', '--error-unmatch', '--', f':(literal){rel}']).returncode != 0:
+                raise ValueError(f'locked file {rel!r} in layer {layer!r} is not tracked in git')
+            rel_files[rel] = expected_sha
+        out[layer] = {
+            'key_sha256': key_sha,
+            'layer_cases_sha256': layer_cases_sha,
+            'files': dict(sorted(rel_files.items())),
+        }
+    return out
+
+
+def _prior_manifest_layers(receipts: list[Json]) -> dict[str, Json]:
+    """Fold accepted-layer entries recorded across earlier answer-key receipts on this branch."""
+    acc: dict[str, Json] = {}
+    for r in receipts:
+        if r.get('kind') == 'answer_key':
+            for layer, info in (r.get('manifest_layers') or {}).items():
+                acc[layer] = info
+    return acc
+
+
+def _verify_layer_amendments(
+    kt: str,
+    prev_layers: dict[str, Json],
+    new_layers: dict[str, Json],
+    key_p: Path,
+    rec_data: Json,
+    repo_root: Path,
+) -> None:
+    """Reject dropped layers/files and verify any amended layer against keytool lock-layer --amend."""
+    dropped_layers = sorted(set(prev_layers) - set(new_layers))
+    if dropped_layers:
+        die(f'manifest dropped previously locked layer(s): {", ".join(dropped_layers)}', 1)
+    amended_layers: list[str] = []
+    for layer, prev_info in sorted(prev_layers.items()):
+        new_info = new_layers[layer]
+        dropped_files = sorted(set(prev_info.get('files') or {}) - set(new_info.get('files') or {}))
+        if dropped_files:
+            die(f'manifest dropped previously locked file(s) from layer {layer!r}: {", ".join(dropped_files)}', 1)
+        if new_info != prev_info:
+            amended_layers.append(layer)
+    if not amended_layers:
+        return
+    with tempfile.TemporaryDirectory(prefix='tstack-ak-amend-') as td:
+        tmp_prev = Path(td) / 'prev_manifest.json'
+        tmp_rec = Path(td) / 'grade_receipt.json'
+        prev_manifest_doc = {
+            'layers': {
+                layer: {
+                    'key_sha256': info['key_sha256'],
+                    'layer_cases_sha256': info['layer_cases_sha256'],
+                    'files': {str((repo_root / rel).resolve()): sha for rel, sha in info['files'].items()},
+                }
+                for layer, info in prev_layers.items()
+            }
+        }
+        tmp_prev.write_text(json.dumps(prev_manifest_doc, indent=2) + '\n')
+        tmp_rec.write_text(json.dumps(rec_data, indent=2) + '\n')
+        for layer in amended_layers:
+            layer_files = [str((repo_root / rel).resolve()) for rel in sorted(new_layers[layer]['files'])]
+            aproc = run([sys.executable, kt, 'lock-layer', '--manifest', str(tmp_prev), '--layer', layer,
+                         '--key', str(key_p), '--receipt', str(tmp_rec), '--amend', '--files', *layer_files])
+            if aproc.returncode != 0:
+                die(f'unverified amendment to accepted layer {layer!r}: {aproc.stderr.strip() or aproc.stdout.strip()}', 1)
+            updated = json.loads(tmp_prev.read_text())['layers'][layer]
+            if (updated.get('key_sha256') != new_layers[layer]['key_sha256']
+                    or updated.get('layer_cases_sha256') != new_layers[layer]['layer_cases_sha256']):
+                die(f'manifest entry for amended layer {layer!r} does not match the freshly graded key', 1)
+
+
 def scan(base: str) -> list[str]:
     # The env var, then test-integrity installed beside this skill, then the usual skills folders.
     candidates = [os.environ['TSTACK_TEST_INTEGRITY_SCAN']] if os.environ.get('TSTACK_TEST_INTEGRITY_SCAN') else [
@@ -270,7 +371,11 @@ def cmd_record(args: argparse.Namespace) -> int:
         if rec_data.get('accepted') is not True or rec_data.get('canary_leaked') is not False:
             die('answer-key grade did not accept cleanly or reported a canary leak', 1)
         prior_manifests = [r.get('manifest') for r in existing if r.get('kind') == 'answer_key' and r.get('manifest')]
+        prev_layers = _prior_manifest_layers(existing)
         manifest_str = str(Path(args.manifest).resolve()) if args.manifest else (prior_manifests[-1] if prior_manifests else '')
+        if prev_layers and not manifest_str:
+            die('cannot drop previously locked layers; pass --manifest with all accepted layers', 1)
+        new_layers: dict[str, Json] = {}
         if manifest_str:
             mp = Path(manifest_str)
             if not mp.is_file():
@@ -278,6 +383,12 @@ def cmd_record(args: argparse.Namespace) -> int:
             cproc = run([sys.executable, kt, 'check-layers', '--manifest', str(mp), '--json'])
             if cproc.returncode != 0:
                 die(f'accepted-layer check failed: {cproc.stderr.strip() or cproc.stdout.strip()}', 1)
+            repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+            try:
+                new_layers = _load_manifest_layers(mp, repo_root)
+            except ValueError as e:
+                die(str(e), 1)
+            _verify_layer_amendments(kt, prev_layers, new_layers, key_p, rec_data, repo_root)
         append_receipt('answer_key', {
             'key_sha256': rec_data['key_sha256'],
             'cases_sha256': rec_data.get('cases_sha256', ''),
@@ -286,6 +397,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             'canary_leaked': False,
             'files': tracked_files,
             'manifest': manifest_str,
+            'manifest_layers': new_layers,
         })
         return 0
     if args.step == 'integrity':
@@ -415,8 +527,22 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                        or hashlib.sha256((repo_root / rel).read_bytes()).hexdigest() != sha]
             prior_manifests = [r.get('manifest') for r in receipts if r.get('kind') == 'answer_key' and r.get('manifest')]
             manifest_path = ak.get('manifest') or (prior_manifests[-1] if prior_manifests else '')
+            recorded_layers = ak.get('manifest_layers') or {}
+            branch_layers = _prior_manifest_layers(receipts)
+            missing_layers = sorted(set(branch_layers) - set(recorded_layers))
+            layer_changed = [
+                f'{layer}:{rel}'
+                for layer, info in sorted(recorded_layers.items())
+                for rel, sha in sorted((info.get('files') or {}).items())
+                if not (repo_root / rel).is_file()
+                or hashlib.sha256((repo_root / rel).read_bytes()).hexdigest() != sha
+            ]
             manifest_err = ''
-            if manifest_path:
+            if missing_layers:
+                manifest_err = f'latest answer-key receipt dropped accepted layer(s): {", ".join(missing_layers)}'
+            elif layer_changed:
+                manifest_err = f'accepted-layer file(s) changed since receipt: {", ".join(layer_changed)}'
+            elif manifest_path:
                 mp = Path(manifest_path)
                 if not mp.is_file():
                     manifest_err = f'layer manifest missing: {mp}'
@@ -424,6 +550,14 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                     cproc = run([sys.executable, keytool_script(), 'check-layers', '--manifest', str(mp), '--json'])
                     if cproc.returncode != 0:
                         manifest_err = f'accepted-layer check failed: {cproc.stderr.strip() or cproc.stdout.strip()}'
+                    else:
+                        try:
+                            disk_layers = _load_manifest_layers(mp, repo_root)
+                        except ValueError as e:
+                            manifest_err = str(e)
+                        else:
+                            if disk_layers != recorded_layers:
+                                manifest_err = f'layer manifest {mp} changed since answer-key receipt was recorded'
             if changed:
                 add('answer_key', False, f'graded file(s) changed since answer-key receipt: {", ".join(changed)}')
             elif manifest_err:
