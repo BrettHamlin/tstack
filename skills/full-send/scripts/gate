@@ -380,6 +380,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         if not key_p.is_file():
             die(f'locked answer-key not found: {args.key}')
         start_head = git('rev-parse', 'HEAD')
+        start_ref = run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip()
         start_receipts_path = receipts_path()
         tracked_files = _verify_tracked_files(args.files)
         kt = keytool_script()
@@ -401,7 +402,9 @@ def cmd_record(args: argparse.Namespace) -> int:
             die('answer-key grade did not accept cleanly or reported a canary leak', 1)
         with receipt_lock(start_receipts_path):
             require_clean('answer-key')
-            if git('rev-parse', 'HEAD') != start_head or receipts_path() != start_receipts_path:
+            if (git('rev-parse', 'HEAD') != start_head
+                    or run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip() != start_ref
+                    or receipts_path() != start_receipts_path):
                 die('HEAD or branch changed while recording answer-key receipt', 1)
             if _verify_tracked_files(args.files) != tracked_files:
                 die('graded file(s) changed while recording answer-key receipt', 1)
@@ -427,7 +430,9 @@ def cmd_record(args: argparse.Namespace) -> int:
                 except ValueError as e:
                     die(str(e), 1)
                 _verify_layer_amendments(kt, prev_layers, new_layers, key_p, rec_data, repo_root)
-            if git('rev-parse', 'HEAD') != start_head or receipts_path() != start_receipts_path:
+            if (git('rev-parse', 'HEAD') != start_head
+                    or run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip() != start_ref
+                    or receipts_path() != start_receipts_path):
                 die('HEAD or branch changed while recording answer-key receipt', 1)
             append_receipt_unlocked('answer_key', {
                 'key_sha256': rec_data['key_sha256'],
