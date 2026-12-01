@@ -175,7 +175,7 @@ def _verify_tracked_files(file_args: list[str]) -> dict[str, str]:
             die(f'graded file {fp!r} is outside the current repository ({repo_root})')
         if not p.is_file():
             die(f'graded file missing: {rel}')
-        if run(['git', 'ls-files', '--error-unmatch', '--', rel]).returncode != 0:
+        if run(['git', '-C', str(repo_root), 'ls-files', '--error-unmatch', '--', f':(literal){rel}']).returncode != 0:
             die(f'graded file {rel!r} is not tracked in git')
         out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
@@ -269,13 +269,15 @@ def cmd_record(args: argparse.Namespace) -> int:
             die(f'answer-key grade returned invalid JSON: {gproc.stdout[:200]}')
         if rec_data.get('accepted') is not True or rec_data.get('canary_leaked') is not False:
             die('answer-key grade did not accept cleanly or reported a canary leak', 1)
-        manifest_str = ''
-        if args.manifest:
-            mp = Path(args.manifest).resolve()
+        prior_manifests = [r.get('manifest') for r in existing if r.get('kind') == 'answer_key' and r.get('manifest')]
+        manifest_str = str(Path(args.manifest).resolve()) if args.manifest else (prior_manifests[-1] if prior_manifests else '')
+        if manifest_str:
+            mp = Path(manifest_str)
+            if not mp.is_file():
+                die(f'accepted-layer manifest missing: {mp}', 1)
             cproc = run([sys.executable, kt, 'check-layers', '--manifest', str(mp), '--json'])
             if cproc.returncode != 0:
                 die(f'accepted-layer check failed: {cproc.stderr.strip() or cproc.stdout.strip()}', 1)
-            manifest_str = str(mp)
         append_receipt('answer_key', {
             'key_sha256': rec_data['key_sha256'],
             'cases_sha256': rec_data.get('cases_sha256', ''),
@@ -411,9 +413,11 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             changed = [rel for rel, sha in (ak.get('files') or {}).items()
                        if not (repo_root / rel).is_file()
                        or hashlib.sha256((repo_root / rel).read_bytes()).hexdigest() != sha]
+            prior_manifests = [r.get('manifest') for r in receipts if r.get('kind') == 'answer_key' and r.get('manifest')]
+            manifest_path = ak.get('manifest') or (prior_manifests[-1] if prior_manifests else '')
             manifest_err = ''
-            if ak.get('manifest'):
-                mp = Path(ak['manifest'])
+            if manifest_path:
+                mp = Path(manifest_path)
                 if not mp.is_file():
                     manifest_err = f'layer manifest missing: {mp}'
                 else:
