@@ -117,9 +117,9 @@ def line_sha(line: str) -> str:
     return hashlib.sha256(line.encode()).hexdigest()
 
 
-def read_receipts() -> tuple[list[Json], str | None]:
+def read_receipts(path: Path | None = None) -> tuple[list[Json], str | None]:
     """All receipts, and an error if the hash chain is broken (a receipt was edited or removed)."""
-    path = receipts_path()
+    path = path or receipts_path()
     if not path.exists():
         return [], None
     receipts, prev = [], None
@@ -142,8 +142,8 @@ def read_receipts() -> tuple[list[Json], str | None]:
 
 
 @contextlib.contextmanager
-def receipt_lock():
-    path = receipts_path()
+def receipt_lock(path: Path | None = None):
+    path = path or receipts_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix('.lock').open('a+') as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
@@ -153,13 +153,13 @@ def receipt_lock():
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
-def append_receipt_unlocked(kind: str, data: Json, *, head: str | None = None) -> None:
-    receipts, err = read_receipts()
+def append_receipt_unlocked(kind: str, data: Json, *, head: str | None = None, path: Path | None = None) -> None:
+    path = path or receipts_path()
+    receipts, err = read_receipts(path)
     if err:
-        die(f'{err}. Delete {receipts_path()} and record every step again on the current head.')
+        die(f'{err}. Delete {path} and record every step again on the current head.')
     prev = line_sha(json.dumps(receipts[-1], sort_keys=True)) if receipts else None
     r = {'kind': kind, 'head': head or git('rev-parse', 'HEAD'), 'at': datetime.now(timezone.utc).isoformat(), 'prev': prev, **data}
-    path = receipts_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(r, sort_keys=True)
     with path.open('a') as f:
@@ -168,8 +168,9 @@ def append_receipt_unlocked(kind: str, data: Json, *, head: str | None = None) -
 
 
 def append_receipt(kind: str, data: Json) -> None:
-    with receipt_lock():
-        append_receipt_unlocked(kind, data)
+    path = receipts_path()
+    with receipt_lock(path):
+        append_receipt_unlocked(kind, data, path=path)
 
 
 def keytool_script() -> str:
@@ -364,13 +365,14 @@ def cmd_record(args: argparse.Namespace) -> int:
             reason = args.skip_reason.strip()
             if not reason:
                 die('--skip-reason must be non-empty')
-            with receipt_lock():
-                existing, chain_err = read_receipts()
+            skip_path = receipts_path()
+            with receipt_lock(skip_path):
+                existing, chain_err = read_receipts(skip_path)
                 if chain_err:
                     die(chain_err)
                 if any(r.get('kind') == 'answer_key' for r in existing):
                     die('cannot record --skip-reason on a branch that already has a graded answer-key receipt')
-                append_receipt_unlocked('answer_key_skip', {'reason': reason})
+                append_receipt_unlocked('answer_key_skip', {'reason': reason}, path=skip_path)
             return 0
         if not (args.key and args.runner and args.files):
             die('usage: gate record answer-key --key FILE --runner CMD --files PATH... [--manifest FILE] (or --skip-reason TEXT)')
@@ -397,13 +399,13 @@ def cmd_record(args: argparse.Namespace) -> int:
             die(f'answer-key grade returned invalid JSON: {gproc.stdout[:200]}')
         if rec_data.get('accepted') is not True or rec_data.get('canary_leaked') is not False:
             die('answer-key grade did not accept cleanly or reported a canary leak', 1)
-        with receipt_lock():
+        with receipt_lock(start_receipts_path):
             require_clean('answer-key')
             if git('rev-parse', 'HEAD') != start_head or receipts_path() != start_receipts_path:
                 die('HEAD or branch changed while recording answer-key receipt', 1)
             if _verify_tracked_files(args.files) != tracked_files:
                 die('graded file(s) changed while recording answer-key receipt', 1)
-            existing, chain_err = read_receipts()
+            existing, chain_err = read_receipts(start_receipts_path)
             if chain_err:
                 die(chain_err)
             prior_manifests = [r.get('manifest') for r in existing if r.get('kind') == 'answer_key' and r.get('manifest')]
@@ -425,6 +427,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 except ValueError as e:
                     die(str(e), 1)
                 _verify_layer_amendments(kt, prev_layers, new_layers, key_p, rec_data, repo_root)
+            if git('rev-parse', 'HEAD') != start_head or receipts_path() != start_receipts_path:
+                die('HEAD or branch changed while recording answer-key receipt', 1)
             append_receipt_unlocked('answer_key', {
                 'key_sha256': rec_data['key_sha256'],
                 'cases_sha256': rec_data.get('cases_sha256', ''),
@@ -434,7 +438,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'files': tracked_files,
                 'manifest': manifest_str,
                 'manifest_layers': new_layers,
-            }, head=start_head)
+            }, head=start_head, path=start_receipts_path)
         return 0
     if args.step == 'integrity':
         require_clean('scan')
