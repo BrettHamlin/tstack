@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SHARED_RUNNER_PROTOCOL_SNIPPET, writeSharedContractBrief } from "../brief.ts";
-import { cleanupRetainedChecker } from "../checker.ts";
+import { CheckerForbiddenToolError, cleanupRetainedChecker, makeForbiddenErrorFromRecord } from "../checker.ts";
 import { readNumber, readString } from "../codec.ts";
 import { createAndVerifyIssue, resolveProjectIdForRepo } from "../driver.ts";
 import { type FiledIssue, formatRequestIssueTitle, resolveBaseShaFromGit, resolveRepoSlugFromGit } from "../issue.ts";
@@ -252,6 +252,14 @@ export const earlyStages: PipelineStage = {
       if (!harnessEnabled(opts.differentialHarness, env)) {
         for (const cid of uncleanedHarnessCheckers()) await cleanupRetainedChecker(client, runPaths.journalPath, runId, cid);
       }
+      // Enforce any recorded harness forbidden-tool scan failure regardless of whether the harness is currently enabled or disabled
+      // (e.g., if a prior key-writer approval stall stopped the run after the harness scanned and cleaned up).
+      const forbiddenHarnessChecker = Object.values(replayJournal(runPaths.journalPath).state.checkers).find(
+        (c) => c.clientRequestId.includes(":key:harness:") && c.transcriptScanOk === false,
+      );
+      if (forbiddenHarnessChecker) {
+        throw makeForbiddenErrorFromRecord(forbiddenHarnessChecker);
+      }
       const refactorScope = replay.state.splitParent?.refactorScope;
       // A refactor part adds no behavior: no answer key, and the zero-difference harness is its only gate.
       if (refactorScope && !harnessEnabled(opts.differentialHarness, env)) {
@@ -320,6 +328,14 @@ export const earlyStages: PipelineStage = {
         ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
       });
       const [keySettled, harnessSettled] = await Promise.allSettled([keyLane, harnessLane]);
+      // Never let a transient key-lane stall or non-forbidden outcome mask a harness forbidden-tool violation.
+      if (
+        harnessSettled.status === "rejected" &&
+        harnessSettled.reason instanceof CheckerForbiddenToolError &&
+        !(keySettled.status === "rejected" && keySettled.reason instanceof CheckerForbiddenToolError)
+      ) {
+        throw harnessSettled.reason;
+      }
       // A key-lane failure or stop wins, as it did when the harness lane ran only after the key lane.
       if (keySettled.status === "rejected") throw keySettled.reason;
       const keyResult = keySettled.value;
@@ -389,6 +405,7 @@ export const earlyStages: PipelineStage = {
       const { preflight, baseLock } = await inStage("key", () => ensureMcp("key"));
       try {
         assertReplayedKeyStageValid(replay.state.keyStage, {
+          runId,
           baseSha: replay.state.baseSha!,
           expectedRequestSha256: replay.state.requestSha256!,
           lock: preflight.lock!,

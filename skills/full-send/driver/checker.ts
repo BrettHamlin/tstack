@@ -1692,7 +1692,7 @@ async function scanAndPersistForChecker(
   });
 }
 
-function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOverride?: ReadonlyArray<CheckerForbiddenToolViolation>): CheckerForbiddenToolError {
+export function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOverride?: ReadonlyArray<CheckerForbiddenToolViolation>): CheckerForbiddenToolError {
   const violations = violationsOverride ?? rec.forbiddenToolViolations ?? [];
   return new CheckerForbiddenToolError({
     role: asCheckerRole(rec.role),
@@ -1702,6 +1702,229 @@ function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOverride?
     scannedItems: violations.length,
     violations,
   });
+}
+
+interface RetainedThreadResolution {
+  readonly projectAlreadyGone: boolean;
+  readonly listedThreads: ReadonlyArray<T3ListedThread>;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly hasUnverifiedOtherThread: boolean;
+  readonly readCoverageUncertain: boolean;
+}
+
+async function resolveRetainedCheckerThread(
+  client: McpToolCaller,
+  rec: CheckerRunRecord,
+  clientRequestId: string,
+  projectId: string,
+  options?: {
+    readonly rpcTimeoutMs?: number;
+    readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+  },
+): Promise<RetainedThreadResolution> {
+  const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
+    options?.rpcTimeoutMs !== undefined
+      ? raceWithShortTimeout(promise, options.rpcTimeoutMs, label, options.scheduleTimer)
+      : promise;
+  const port = createT3Port(client);
+  const listedThreads: T3ListedThread[] = [];
+  let projectAlreadyGone = false;
+  try {
+    let cursor: number | undefined;
+    let exhaustedPages = false;
+    for (let page = 0; page < 500; page += 1) {
+      const res = await boundRpc(
+        port.listThreads({
+          projectId,
+          limit: 50,
+          includeSubagents: true,
+          ...(cursor !== undefined ? { cursor } : {}),
+        }),
+        "t3_thread_list",
+      );
+      if (!res.hasThreadsArray) {
+        throw new Error(
+          `t3_thread_list for retained checker project '${projectId}' returned a missing or non-array threads payload; refusing destructive deletion.`,
+        );
+      }
+      listedThreads.push(...res.threads);
+      if (res.rawNextCursor === null) {
+        exhaustedPages = true;
+        break;
+      }
+      if (
+        res.nextCursor === undefined ||
+        res.nextCursor === null ||
+        (cursor !== undefined && res.nextCursor <= cursor)
+      ) {
+        throw new Error(
+          `t3_thread_list for retained checker project '${projectId}' returned an invalid or non-advancing nextCursor (${String(res.rawNextCursor)}); refusing destructive deletion.`,
+        );
+      }
+      cursor = res.nextCursor;
+    }
+    if (!exhaustedPages) {
+      throw new Error(
+        `t3_thread_list for retained checker project '${projectId}' did not finish pagination within 500 pages; refusing destructive deletion.`,
+      );
+    }
+  } catch (listErr) {
+    if (listErr instanceof McpToolError) {
+      const registered = await boundRpc(listRegisteredProjects(client), "t3_project_list");
+      if (!registered.some((p) => p.id === projectId)) {
+        projectAlreadyGone = true;
+      } else {
+        throw listErr;
+      }
+    } else {
+      throw listErr;
+    }
+  }
+
+  if (projectAlreadyGone || listedThreads.length === 0) {
+    return {
+      projectAlreadyGone,
+      listedThreads,
+      hasUnverifiedOtherThread: false,
+      readCoverageUncertain: false,
+    };
+  }
+
+  const expectedTitle = formatExpectedCheckerTitle(
+    asCheckerRole(rec.role),
+    rec.briefId,
+    clientRequestId.endsWith(":cap-retry-2") ? 2 : 1,
+  );
+  const cidMatches = listedThreads.filter((t) => t.clientRequestId === clientRequestId);
+  let matched: T3ListedThread | undefined = cidMatches.length === 1 ? cidMatches[0] : undefined;
+  let resolvedThreadRunId: string | undefined;
+  let readCoverageUncertain = cidMatches.length > 1;
+  if (!matched && cidMatches.length === 0) {
+    for (const candidate of listedThreads) {
+      const candId = candidate.threadId ?? candidate.id;
+      if (!candId) {
+        readCoverageUncertain = true;
+        continue;
+      }
+      try {
+        const read = await boundRpc(
+          port.readThread({ threadId: candId, view: "messages", limit: 1 }),
+          "t3_thread_read",
+        );
+        const runMatch = read.recentRuns.find((r) => r.clientRequestId === clientRequestId);
+        if (runMatch) {
+          matched = candidate;
+          if (runMatch.runId) resolvedThreadRunId = runMatch.runId;
+          break;
+        }
+      } catch (readErr) {
+        if (readErr instanceof TokenExpiredError) throw readErr;
+        readCoverageUncertain = true;
+      }
+    }
+  }
+  if (!matched && cidMatches.length === 0) {
+    const titleMatches = listedThreads.filter(
+      (t) => t.title === expectedTitle && (!t.clientRequestId || t.clientRequestId === clientRequestId),
+    );
+    if (titleMatches.length === 1) {
+      matched = titleMatches[0];
+    } else if (titleMatches.length > 1) {
+      readCoverageUncertain = true;
+    }
+  }
+  const resolvedThreadId = matched ? (matched.threadId ?? matched.id) : undefined;
+  const hasUnverifiedOtherThread =
+    !resolvedThreadId ||
+    listedThreads.some((t) => {
+      const tid = t.threadId ?? t.id;
+      return !tid || tid !== resolvedThreadId;
+    });
+  return {
+    projectAlreadyGone: false,
+    listedThreads,
+    ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+    ...(resolvedThreadRunId ? { threadRunId: resolvedThreadRunId } : {}),
+    hasUnverifiedOtherThread,
+    readCoverageUncertain,
+  };
+}
+
+async function reconcileDispatchedPreparedChecker(
+  client: McpToolCaller,
+  journalPath: string,
+  runId: string,
+  clientRequestId: string,
+  rec: CheckerRunRecord,
+  options?: {
+    readonly now?: () => number;
+    readonly rpcTimeoutMs?: number;
+    readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+  },
+): Promise<"reattach" | "cleaned"> {
+  if (!rec.modelSelection) return "cleaned";
+  const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
+    options?.rpcTimeoutMs !== undefined
+      ? raceWithShortTimeout(promise, options.rpcTimeoutMs, label, options.scheduleTimer)
+      : promise;
+  const projectId =
+    rec.projectId ??
+    (rec.checkoutDir
+      ? (await boundRpc(findProjectByWorkspaceRoot(client, rec.checkoutDir), "t3_project_list")) ?? undefined
+      : undefined);
+
+  if (projectId) {
+    const resolved = await resolveRetainedCheckerThread(client, rec, clientRequestId, projectId, {
+      rpcTimeoutMs: options?.rpcTimeoutMs,
+      scheduleTimer: options?.scheduleTimer,
+    });
+    if (!resolved.projectAlreadyGone && resolved.threadId) {
+      const nowMs = (options?.now ?? Date.now)();
+      const startedWaitMs = rec.waitStartedAtMs ?? nowMs;
+      const startedProgressMs = rec.lastProgressAtMs ?? startedWaitMs;
+      appendNextCheckerJournal(journalPath, runId, "checker_started", clientRequestId, {
+        role: rec.role,
+        briefId: rec.briefId,
+        briefSha256: rec.briefSha256,
+        requestSha256: rec.requestSha256 ?? "",
+        baseSha: rec.baseSha ?? rec.commitSha,
+        commitSha: rec.commitSha,
+        clientRequestId,
+        projectId,
+        ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
+        threadId: resolved.threadId,
+        ...(resolved.threadRunId ? { threadRunId: resolved.threadRunId } : {}),
+        modelSelection: rec.modelSelection,
+        provider: rec.modelSelection.provider,
+        model: rec.modelSelection.model,
+        ...(rec.assignmentEpoch !== undefined ? { assignmentEpoch: rec.assignmentEpoch } : {}),
+        ...(rec.family ? { family: rec.family } : {}),
+        ...(rec.canonicalModel ? { canonicalModel: rec.canonicalModel } : {}),
+        ...(rec.resolvedRoute !== undefined ? { resolvedRoute: rec.resolvedRoute } : {}),
+        waitStartedAtMs: startedWaitMs,
+        lastProgressAtMs: startedProgressMs,
+      });
+      return "reattach";
+    }
+  }
+
+  await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
+    role: rec.role,
+    briefId: rec.briefId,
+    briefSha256: rec.briefSha256,
+    requestSha256: rec.requestSha256 ?? "",
+    baseSha: rec.baseSha ?? rec.commitSha,
+    commitSha: rec.commitSha,
+    projectId,
+    checkoutDir: rec.checkoutDir,
+    modelSelection: rec.modelSelection,
+    shouldJournal: true,
+    forceDelete: false,
+    ...(options?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
+    ...(options?.scheduleTimer ? { scheduleTimer: options.scheduleTimer } : {}),
+  });
+  return "cleaned";
 }
 
 export async function cleanupRetainedChecker(
@@ -1754,115 +1977,19 @@ export async function cleanupRetainedChecker(
     let resolvedThreadRunId: string | undefined = rec.threadRunId;
     let forceDeleteProject = rec.projectPreserved !== true;
 
-    // Resolve any accepted thread in the dedicated temporary project before deletion when threadId is missing
-    // (e.g. lost launch reply with launchDispatched: true), so no accepted checker thread is ever force-deleted unscanned.
+    // Resolve any positively-identified accepted thread in the dedicated temporary project before deletion when
+    // threadId is missing (e.g. lost launch reply with launchDispatched: true), preserving the project (forceDelete: false)
+    // whenever no positively-identified thread is found or thread coverage is uncertain.
     if (!resolvedThreadId && projectId) {
-      const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
-        options?.rpcTimeoutMs !== undefined
-          ? raceWithShortTimeout(promise, options.rpcTimeoutMs, label, options.scheduleTimer)
-          : promise;
-      const port = createT3Port(client);
-      const listedThreads: T3ListedThread[] = [];
-      let projectAlreadyGone = false;
-      try {
-        let cursor: number | undefined;
-        let exhaustedPages = false;
-        for (let page = 0; page < 500; page += 1) {
-          const res = await boundRpc(
-            port.listThreads({
-              projectId,
-              limit: 50,
-              includeSubagents: true,
-              ...(cursor !== undefined ? { cursor } : {}),
-            }),
-            "t3_thread_list",
-          );
-          if (!res.hasThreadsArray) {
-            throw new Error(
-              `t3_thread_list for retained checker project '${projectId}' returned a missing or non-array threads payload; refusing destructive deletion.`,
-            );
-          }
-          listedThreads.push(...res.threads);
-          if (res.rawNextCursor === null) {
-            exhaustedPages = true;
-            break;
-          }
-          if (
-            res.nextCursor === undefined ||
-            res.nextCursor === null ||
-            (cursor !== undefined && res.nextCursor <= cursor)
-          ) {
-            throw new Error(
-              `t3_thread_list for retained checker project '${projectId}' returned an invalid or non-advancing nextCursor (${String(res.rawNextCursor)}); refusing destructive deletion.`,
-            );
-          }
-          cursor = res.nextCursor;
-        }
-        if (!exhaustedPages) {
-          throw new Error(
-            `t3_thread_list for retained checker project '${projectId}' did not finish pagination within 500 pages; refusing destructive deletion.`,
-          );
-        }
-      } catch (listErr) {
-        if (listErr instanceof McpToolError) {
-          const registered = await boundRpc(listRegisteredProjects(client), "t3_project_list");
-          if (!registered.some((p) => p.id === projectId)) {
-            projectAlreadyGone = true;
-          } else {
-            throw listErr;
-          }
-        } else {
-          throw listErr;
-        }
-      }
-
-      if (!projectAlreadyGone) {
-        if (listedThreads.length === 0) {
+      const resolved = await resolveRetainedCheckerThread(client, rec, clientRequestId, projectId, options);
+      if (!resolved.projectAlreadyGone) {
+        if (resolved.listedThreads.length === 0) {
           // Refuse forced deletion if T3 secretly holds an archived/hidden thread omitted from t3_thread_list.
           forceDeleteProject = false;
         } else {
-          const expectedTitle = formatExpectedCheckerTitle(
-            asCheckerRole(rec.role),
-            rec.briefId,
-            clientRequestId.endsWith(":cap-retry-2") ? 2 : 1,
-          );
-          let matched = listedThreads.find((t) => t.clientRequestId === clientRequestId);
-          if (!matched) {
-            for (const candidate of listedThreads) {
-              const candId = candidate.threadId ?? candidate.id;
-              if (!candId) continue;
-              try {
-                const read = await boundRpc(
-                  port.readThread({ threadId: candId, view: "messages", limit: 1 }),
-                  "t3_thread_read",
-                );
-                const runMatch = read.recentRuns.find((r) => r.clientRequestId === clientRequestId);
-                if (runMatch) {
-                  matched = candidate;
-                  if (runMatch.runId) resolvedThreadRunId = runMatch.runId;
-                  break;
-                }
-              } catch (readErr) {
-                if (readErr instanceof TokenExpiredError) throw readErr;
-              }
-            }
-          }
-          if (!matched) {
-            matched = listedThreads.find((t) => t.title === expectedTitle);
-          }
-          if (!matched && listedThreads.length === 1) {
-            matched = listedThreads[0];
-          }
-          if (matched) {
-            resolvedThreadId = matched.threadId ?? matched.id;
-          }
-          const hasUnverifiedOtherThread =
-            !resolvedThreadId ||
-            listedThreads.some((t) => {
-              const tid = t.threadId ?? t.id;
-              return !tid || tid !== resolvedThreadId;
-            });
-          if (hasUnverifiedOtherThread) {
+          resolvedThreadId = resolved.threadId;
+          resolvedThreadRunId = resolved.threadRunId ?? resolvedThreadRunId;
+          if (resolved.hasUnverifiedOtherThread || resolved.readCoverageUncertain) {
             forceDeleteProject = false;
           }
         }
@@ -2668,6 +2795,51 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         (!rec.modelSelection ||
           !modelSelectionsEqual(rec.modelSelection, effectiveModel) ||
           (rec.resolvedRoute !== undefined && resolvedRouteKey(rec.resolvedRoute) !== effectiveRouteKey));
+      const isDifferentPreparedRoute = (rec: CheckerRunRecord): boolean =>
+        !rec.modelSelection ||
+        !modelSelectionsEqual(rec.modelSelection, effectiveModel) ||
+        (rec.resolvedRoute !== undefined && resolvedRouteKey(rec.resolvedRoute) !== effectiveRouteKey);
+      const matchingPreparedEntriesFor = (
+        checkers: Readonly<Record<string, CheckerRunRecord>>,
+        parentCid: string,
+      ): Array<[string, CheckerRunRecord]> =>
+        Object.entries(checkers).filter(
+          ([cid, rec]) =>
+            (cid === parentCid || cid.startsWith(`${parentCid}:resumed-`) || cid === `${parentCid}:cap-retry-2`) &&
+            rec.status === "prepared" &&
+            !rec.threadId &&
+            !rec.cleanedUp,
+        );
+      const reconcileBeforeSwitchingFrom = async (
+        checkers: Readonly<Record<string, CheckerRunRecord>>,
+        parentCid: string,
+      ): Promise<boolean> => {
+        const entries = matchingPreparedEntriesFor(checkers, parentCid);
+        for (const [cid, rec] of entries) {
+          if (rec.launchDispatched === true) {
+            const outcome = await reconcileDispatchedPreparedChecker(
+              params.client,
+              journalPath,
+              params.runId,
+              cid,
+              rec,
+              {
+                now: params.now,
+                scheduleTimer: params.scheduleTimer,
+              },
+            );
+            if (outcome === "reattach") {
+              return true;
+            }
+          } else if (rec.projectId || rec.checkoutDir) {
+            await cleanupRetainedChecker(params.client, journalPath, params.runId, cid, {
+              scheduleTimer: params.scheduleTimer,
+            });
+          }
+        }
+        return false;
+      };
+
       let attemptCid: string | undefined;
       if (attempt === 1) {
         const resumedEpochIsStale =
@@ -2697,6 +2869,20 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           const baseIsStalePrepared = isStalePrepared(initialReplayed?.checkers[baseCid]);
           attemptCid = baseIsStalePrepared ? `${baseCid}:e${epoch}` : params.clientRequestId;
         }
+        // On resume with route reassignment, reconcile any previously dispatched prepared attempt whose route changed
+        // (reattach if T3 accepted it, or clean up its project and dispatch under the new epoch request ID).
+        if (reassigned && initialReplayed) {
+          const initialEffectiveCid = attemptCid ?? baseCid;
+          const dispatchedChanged = matchingPreparedEntriesFor(initialReplayed.checkers, initialEffectiveCid).some(
+            ([, rec]) => rec.launchDispatched === true && isDifferentPreparedRoute(rec),
+          );
+          if (dispatchedChanged) {
+            const shouldReattach = await reconcileBeforeSwitchingFrom(initialReplayed.checkers, initialEffectiveCid);
+            if (!shouldReattach) {
+              attemptCid = epoch > 0 ? `${baseCid}:e${epoch}` : params.clientRequestId;
+            }
+          }
+        }
       } else if (rateLimitRetry) {
         attemptCid = lastAttemptCid;
       } else {
@@ -2709,11 +2895,17 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           prevRole !== undefined &&
           roleAssignmentsEqual(prevRole, effectiveRole) &&
           hasCompletedOrLaunchedBaseCid(latestCheckers, prevCid);
-        attemptCid = preserveLaunchedSameRoute
+        const candidateAttemptCid = preserveLaunchedSameRoute
           ? prevCid
           : epoch > 0
             ? `${baseCid}:e${epoch}`
             : params.clientRequestId;
+        if (prevCid !== undefined && (candidateAttemptCid ?? baseCid) !== prevCid) {
+          const shouldReattach = await reconcileBeforeSwitchingFrom(latestCheckers, prevCid);
+          attemptCid = shouldReattach ? prevCid : candidateAttemptCid;
+        } else {
+          attemptCid = candidateAttemptCid;
+        }
       }
       const effectiveAttemptCid = attemptCid ?? baseCid;
       if (!firstRoleByCid.has(effectiveAttemptCid)) {

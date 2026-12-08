@@ -72,6 +72,7 @@ import {
   getSlotConfig,
   type LockFile,
   type ResolvedRouteValue,
+  type RoleLockConfig,
   requireSlotConfig,
   verifySlotFamily,
 } from "./lock.ts";
@@ -928,6 +929,7 @@ function extractCheckerEpoch(clientRequestId: string): number | undefined {
 export function assertReplayedKeyStageValid(
   record: KeyStageRecord,
   params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock" | "baseLock"> & {
+    readonly runId?: string;
     readonly routing?: RoutingStateRecord;
     readonly checkers?: Readonly<Record<string, CheckerRunRecord>>;
     readonly refactorScope?: ReadonlyArray<string>;
@@ -945,6 +947,12 @@ export function assertReplayedKeyStageValid(
     writer: KeyWriterDecisionSummary,
     c: { readonly family: string; readonly provider: string; readonly model: string } | undefined,
   ): boolean => Boolean(c && writer.family === c.family && writer.provider === c.provider && writer.model === c.model);
+  const isKeySpecAttemptCid = (cid: string, slot: "key_writer_a" | "key_writer_b"): boolean => {
+    const m = /^fullsend:([^:]+):key:(key_writer_a|key_writer_b):([0-9a-f]{40})(?:$|:)/u.exec(cid);
+    if (!m) return false;
+    if (params.runId !== undefined && m[1] !== params.runId) return false;
+    return m[2] === slot && m[3] === record.baseSha;
+  };
   const hasRefactorScope = Boolean(params.refactorScope && params.refactorScope.length > 0);
   const validateWriter = (
     writer: KeyWriterDecisionSummary,
@@ -954,10 +962,6 @@ export function assertReplayedKeyStageValid(
     if (!isDynamicLock(baseLock)) {
       return matchesConfig(writer, baseCfg);
     }
-    const allSlotConfigs = [
-      baseCfg,
-      ...(params.routing?.epochs ?? []).map((e) => e.assignments[slot]).filter((a): a is NonNullable<typeof a> => Boolean(a)),
-    ];
     if (
       hasRefactorScope &&
       writer.briefId === "refactor-part" &&
@@ -977,8 +981,12 @@ export function assertReplayedKeyStageValid(
     const acceptedAttempts = Object.values(params.checkers ?? {}).filter(
       (c) =>
         c.role === slot &&
+        isKeySpecAttemptCid(c.clientRequestId, slot) &&
         c.status === "completed" &&
         c.transcriptScanOk !== false &&
+        c.startedSeq < record.decidedSeq &&
+        c.completedSeq !== undefined &&
+        c.completedSeq < record.decidedSeq &&
         c.briefId === writer.briefId &&
         c.briefSha256 === writer.briefSha256 &&
         (c.baseSha === undefined || c.baseSha === record.baseSha) &&
@@ -994,28 +1002,61 @@ export function assertReplayedKeyStageValid(
       if (attempt.family !== undefined && attempt.family !== writer.family) {
         return false;
       }
-      const effectiveEpoch = attempt.assignmentEpoch ?? extractCheckerEpoch(attempt.clientRequestId);
-      if (effectiveEpoch !== undefined) {
-        if (effectiveEpoch > 0 && !(params.routing?.epochs ?? []).some((e) => e.epoch === effectiveEpoch)) {
-          return false;
-        }
-        let epochCfg = baseCfg;
-        for (const e of params.routing?.epochs ?? []) {
-          if (e.epoch <= effectiveEpoch && e.assignments[slot]) {
-            epochCfg = e.assignments[slot]!;
-          }
-        }
+      const matchesEpochProvenance = (cfg: RoleLockConfig): boolean => {
         if (
           attempt.resolvedRoute !== undefined &&
-          "resolvedRoute" in epochCfg &&
-          epochCfg.resolvedRoute !== undefined &&
-          resolvedRouteKey(attempt.resolvedRoute) !== resolvedRouteKey(epochCfg.resolvedRoute)
+          "resolvedRoute" in cfg &&
+          cfg.resolvedRoute !== undefined &&
+          resolvedRouteKey(attempt.resolvedRoute) !== resolvedRouteKey(cfg.resolvedRoute)
         ) {
           return false;
         }
-        return matchesConfig(writer, epochCfg);
+        if (
+          attempt.canonicalModel !== undefined &&
+          "canonicalModel" in cfg &&
+          cfg.canonicalModel !== undefined &&
+          attempt.canonicalModel !== cfg.canonicalModel
+        ) {
+          return false;
+        }
+        return matchesConfig(writer, cfg);
+      };
+      const effectiveEpoch = attempt.assignmentEpoch ?? extractCheckerEpoch(attempt.clientRequestId);
+      if (effectiveEpoch !== undefined) {
+        if (effectiveEpoch > 0) {
+          const epochEntry = (params.routing?.epochs ?? []).find((e) => e.epoch === effectiveEpoch);
+          if (
+            !epochEntry ||
+            epochEntry.recordedSeq >= record.decidedSeq ||
+            epochEntry.recordedSeq >= attempt.completedSeq!
+          ) {
+            return false;
+          }
+        }
+        let epochCfg: RoleLockConfig = baseCfg;
+        let bestEpoch = 0;
+        for (const e of params.routing?.epochs ?? []) {
+          if (
+            e.epoch <= effectiveEpoch &&
+            e.epoch >= bestEpoch &&
+            e.recordedSeq < record.decidedSeq &&
+            e.recordedSeq < attempt.completedSeq! &&
+            e.assignments[slot]
+          ) {
+            epochCfg = e.assignments[slot]!;
+            bestEpoch = e.epoch;
+          }
+        }
+        return matchesEpochProvenance(epochCfg);
       }
-      return allSlotConfigs.some((c) => matchesConfig(writer, c));
+      const preDecisionCfgs: RoleLockConfig[] = [
+        baseCfg,
+        ...(params.routing?.epochs ?? [])
+          .filter((e) => e.recordedSeq < record.decidedSeq && e.recordedSeq < attempt.completedSeq!)
+          .map((e) => e.assignments[slot])
+          .filter((a): a is NonNullable<typeof a> => Boolean(a)),
+      ];
+      return preDecisionCfgs.some((c) => matchesEpochProvenance(c));
     });
   };
   if (

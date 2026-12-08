@@ -954,6 +954,7 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           status: "completed" as const,
           cleanedUp: true,
           startedSeq: capRetryRec!.startedSeq,
+          completedSeq: capRetryRec!.completedSeq,
           modelSelection: {
             provider: kwbEpoch5.provider,
             model: kwbEpoch5.model,
@@ -1030,6 +1031,24 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
               checkers: checkersForCapReplay,
             },
           ),
+        ).toThrow(PipelineInvariantError);
+        // Sol R5 Finding 4: replay must reject a completed cap retry whose recorded canonicalModel disagrees
+        // with its launch epoch's assignment.
+        expect(() =>
+          assertReplayedKeyStageValid(capKeyDecision, {
+            baseSha,
+            expectedRequestSha256: keyBrief.requestSha256,
+            lock: effLockEpoch5,
+            baseLock: v2Lock,
+            routing: capState.routing,
+            checkers: {
+              ...checkersForCapReplay,
+              [`${capEpochBaseCid}:e1:cap-retry-2`]: {
+                ...capRetryRec!,
+                canonicalModel: "forged/wrong-canonical-model",
+              },
+            },
+          }),
         ).toThrow(PipelineInvariantError);
 
         // Sol R4 Finding 3: a fresh harness dispatch (initial validation succeeds, no explicit expectedEpoch) must
@@ -1190,6 +1209,153 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(acceptedRouteOnly).toBeDefined();
         expect((acceptedRouteOnly!.payload as { resolvedRoute?: unknown; epoch?: number }).resolvedRoute).toBe("route-kwa-e6");
         expect((acceptedRouteOnly!.payload as { resolvedRoute?: unknown; epoch?: number }).epoch).toBe(6);
+
+        // Sol R5 Finding 1a: T3 accepts launch and returns 429, then the SAME slot's route changes during backoff
+        // (epoch 7 -> epoch 8). Reconcile must resolve the accepted thread and reattach instead of launching a second
+        // thread under :e8 or leaking the original project.
+        const rlSameSlotAcceptedCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:rl-same-slot-accepted`;
+        fakeResume.injectFault("t3_thread_launch", {
+          kind: "drop_after_launch",
+          status: 429,
+          message: "429 rate limited after launch accepted before same-slot route change",
+          remaining: 1,
+          match: (args) => String(args.clientRequestId ?? "") === rlSameSlotAcceptedCid,
+        });
+        let sameSlotAcceptedBumped = false;
+        const rlSameSlotAcceptedRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch7,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: rlSameSlotAcceptedCid,
+          expectedEpoch: 7,
+          skipPreDispatchValidation: true,
+          rateLimitBackoffMs: 1,
+          sleep: async () => {
+            if (!sameSlotAcceptedBumped) {
+              sameSlotAcceptedBumped = true;
+              appendJournalEvent(runPaths.journalPath, {
+                runId,
+                type: "assignment_epoch",
+                stage: "key",
+                transitionId: `${runId}:routing:epoch:8`,
+                payload: {
+                  epoch: 8,
+                  snapshotId: "snap-dyn-e8",
+                  mode: "resolve_remaining",
+                  reason: "same_slot_route_change_during_accepted_429_backoff",
+                  reassignedSlots: ["key_writer_a"],
+                  assignments: {
+                    key_writer_a: {
+                      ...v2Lock.roles.key_writer_a,
+                      provider: "openrouter",
+                      model: "deepseek-r2",
+                      canonicalModel: "deepseek/deepseek-r2",
+                      family: "cat-zeta",
+                      resolvedRoute: "route-kwa-e8-changed",
+                    },
+                  },
+                },
+              });
+            }
+          },
+        });
+        expect(sameSlotAcceptedBumped).toBe(true);
+        expect(rlSameSlotAcceptedRes.clientRequestId).toBe(rlSameSlotAcceptedCid);
+        expect(rlSameSlotAcceptedRes.reattached).toBe(true);
+        expect(rlSameSlotAcceptedRes.model).toBe("qwen-3-coder");
+        expect(launchRpcsFor(rlSameSlotAcceptedCid)).toHaveLength(1);
+        expect(fakeResume.launchedThreads.filter((t) => t.clientRequestId?.startsWith(rlSameSlotAcceptedCid))).toHaveLength(1);
+        const rlSameSlotAcceptedRec = replayJournal(runPaths.journalPath).state.checkers[rlSameSlotAcceptedCid];
+        expect(rlSameSlotAcceptedRec?.status).toBe("completed");
+        expect(rlSameSlotAcceptedRec?.cleanedUp).toBe(true);
+        expect(rlSameSlotAcceptedRec?.projectId).toBeDefined();
+        expect(fakeResume.projects.has(rlSameSlotAcceptedRec!.projectId!)).toBe(false);
+        expect(fakeResume.deletedProjectIds).toContain(rlSameSlotAcceptedRec!.projectId!);
+
+        // Sol R5 Finding 1b: T3 rejects launch with 429 (no thread created), then the SAME slot's route changes
+        // during backoff (epoch 8 -> epoch 9). Reconcile must clean up the original prepared project before
+        // launching the replacement under :e9.
+        const rlSameSlotRejectedCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:rl-same-slot-rejected`;
+        const effLockEpoch8 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+        fakeResume.injectFault("t3_thread_launch", {
+          kind: "http_error",
+          status: 429,
+          message: "429 rejected before thread creation",
+          remaining: 1,
+          match: (args) => String(args.clientRequestId ?? "") === rlSameSlotRejectedCid,
+        });
+        let sameSlotRejectedBumped = false;
+        const rlSameSlotRejectedRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch8,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: rlSameSlotRejectedCid,
+          expectedEpoch: 8,
+          skipPreDispatchValidation: true,
+          rateLimitBackoffMs: 1,
+          sleep: async () => {
+            if (!sameSlotRejectedBumped) {
+              sameSlotRejectedBumped = true;
+              appendJournalEvent(runPaths.journalPath, {
+                runId,
+                type: "assignment_epoch",
+                stage: "key",
+                transitionId: `${runId}:routing:epoch:9`,
+                payload: {
+                  epoch: 9,
+                  snapshotId: "snap-dyn-e9",
+                  mode: "resolve_remaining",
+                  reason: "same_slot_route_change_during_rejected_429_backoff",
+                  reassignedSlots: ["key_writer_a"],
+                  assignments: {
+                    key_writer_a: {
+                      ...v2Lock.roles.key_writer_a,
+                      provider: "openrouter",
+                      model: "qwen-3-coder",
+                      canonicalModel: "qwen/qwen-3-coder",
+                      family: "cat-alpha",
+                      resolvedRoute: "route-kwa-e9-replacement",
+                    },
+                  },
+                },
+              });
+            }
+          },
+        });
+        expect(sameSlotRejectedBumped).toBe(true);
+        expect(rlSameSlotRejectedRes.clientRequestId).toBe(`${rlSameSlotRejectedCid}:e9`);
+        expect(rlSameSlotRejectedRes.model).toBe("qwen-3-coder");
+        const afterRejectedState = replayJournal(runPaths.journalPath).state;
+        const origRejectedRec = afterRejectedState.checkers[rlSameSlotRejectedCid];
+        expect(origRejectedRec?.cleanedUp).toBe(true);
+        expect(origRejectedRec?.projectId).toBeDefined();
+        expect(fakeResume.projects.has(origRejectedRec!.projectId!)).toBe(false);
+        expect(fakeResume.deletedProjectIds).toContain(origRejectedRec!.projectId!);
+        const replAcceptedRec = afterRejectedState.checkers[`${rlSameSlotRejectedCid}:e9`];
+        expect(replAcceptedRec?.status).toBe("completed");
+        expect(replAcceptedRec?.cleanedUp).toBe(true);
+        expect(replAcceptedRec?.projectId).toBeDefined();
+        expect(fakeResume.projects.has(replAcceptedRec!.projectId!)).toBe(false);
       } finally {
         await resumeClient.close();
         fakeResume.stop();
@@ -1572,6 +1738,117 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
             checkers: seeded.checkers,
           },
         ),
+      ).toThrow(PipelineInvariantError);
+
+      // T-86d605f6: a forged key_stage_decided must not be satisfied by a later harness receipt, a pre-decision
+      // harness receipt, a post-decision key-spec completion, or an epoch recorded after decidedSeq.
+      const forgedKeyWriterA = {
+        ...seeded.keyStage!.keyWriterA,
+        family: "cat-zeta",
+        provider: "openrouter",
+        model: "deepseek-r2",
+        briefId: "harness-write-forged",
+        briefSha256: "c".repeat(64),
+      };
+      const forgedDecision = {
+        ...seeded.keyStage!,
+        keyWriterA: forgedKeyWriterA,
+      };
+      const laterHarnessReceipt = {
+        role: "key_writer_a",
+        briefId: forgedKeyWriterA.briefId,
+        briefSha256: forgedKeyWriterA.briefSha256,
+        requestSha256,
+        baseSha,
+        commitSha: baseSha,
+        clientRequestId: `fullsend:${runId}:key:harness:write:${baseSha}:e1`,
+        status: "completed" as const,
+        cleanedUp: true,
+        startedSeq: 110,
+        completedSeq: 120,
+        modelSelection: { provider: "openrouter", model: "deepseek-r2" },
+        provider: "openrouter",
+        model: "deepseek-r2",
+        assignmentEpoch: 1,
+        family: "cat-zeta",
+        canonicalModel: "deepseek/deepseek-r2",
+        resolvedRoute: "route-kwa-other",
+      };
+      // (a) Later harness receipt (role=key_writer_a, completedSeq > decidedSeq, epoch 1 recordedSeq > decidedSeq) -> rejected.
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: fakeEpochRouting,
+          checkers: { ...seeded.checkers, [laterHarnessReceipt.clientRequestId]: laterHarnessReceipt },
+        }),
+      ).toThrow(PipelineInvariantError);
+      // (b) Pre-decision harness receipt (even if epoch 1 and completion both predate decidedSeq) -> rejected (not a key-spec CID).
+      const preEpoch1Routing = {
+        ...fakeEpochRouting,
+        epochs: [{ ...fakeEpochRouting.epochs[0]!, recordedSeq: 1 }],
+      };
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: preEpoch1Routing,
+          checkers: {
+            ...seeded.checkers,
+            [laterHarnessReceipt.clientRequestId]: {
+              ...laterHarnessReceipt,
+              startedSeq: 2,
+              completedSeq: 3,
+            },
+          },
+        }),
+      ).toThrow(PipelineInvariantError);
+      // (c) Post-decision key-spec completion (completedSeq > decidedSeq) -> rejected even with pre-decision epoch.
+      const postDecidedKeySpecCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:r2:e1`;
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: preEpoch1Routing,
+          checkers: {
+            ...seeded.checkers,
+            [postDecidedKeySpecCid]: {
+              ...laterHarnessReceipt,
+              clientRequestId: postDecidedKeySpecCid,
+              startedSeq: 2,
+              completedSeq: seeded.keyStage!.decidedSeq + 5,
+            },
+          },
+        }),
+      ).toThrow(PipelineInvariantError);
+      // (d) Pre-decision key-spec completion referencing an epoch recorded AFTER decidedSeq -> rejected.
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: fakeEpochRouting,
+          checkers: {
+            ...seeded.checkers,
+            [postDecidedKeySpecCid]: {
+              ...laterHarnessReceipt,
+              clientRequestId: postDecidedKeySpecCid,
+              startedSeq: 2,
+              completedSeq: seeded.keyStage!.decidedSeq - 1,
+            },
+          },
+        }),
       ).toThrow(PipelineInvariantError);
 
       // T-95f2556f: synthetic refactor-part writers require recorded refactorScope and must match the
