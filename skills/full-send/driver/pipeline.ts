@@ -1,5 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type AgentTurnPhase, type AgentTurnProgress, type AgentTurnRef, runAgentTurn } from "./agent_turn.ts";
@@ -7,7 +7,7 @@ import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection
 import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./checker.ts";
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
 import { type DriverOptions, openMcpClient } from "./driver.ts";
-import { type Grader, writeBaseVersionsForCopyCheck } from "./grader.ts";
+import type { Grader } from "./grader.ts";
 import { GhIssueFiler } from "./issue.ts";
 import {
   acquireRunLock, appendJournalEvent, effectiveAssignment, effectiveLockForState, effectiveThread,
@@ -1785,13 +1785,7 @@ export class ShellGateRecorder implements GateRecorder {
         akArgs.push("--files", ...trackedFiles);
         const oracleFiles = gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
         if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) {
-          const baseCopyDir = ctx.runDir
-            ? join(ctx.runDir, "copy-check-base", ctx.headSha.slice(0, 12))
-            : mkdtempSync(join(tmpdir(), "gate-copy-base-"));
-          for (const baseFile of writeBaseVersionsForCopyCheck(ctx.repoRoot, diffBaseSha, trackedFiles, baseCopyDir)) {
-            akArgs.push("--shared-file", baseFile);
-          }
-          akArgs.push("--oracle-files", ...oracleFiles);
+          akArgs.push("--oracle-files", ...oracleFiles, "--copy-base-ref", diffBaseSha);
         }
       }
     } else {

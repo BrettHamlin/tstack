@@ -7,7 +7,8 @@ import { KeytoolGrader } from "./grader.ts";
 import { commitFile, initGitRepo } from "./test_helpers/pipeline_scenario.ts";
 
 // #111: oracles are written on top of the base code, so a candidate that keeps the base's wording shares long
-// runs with every oracle. That shared base code is not evidence of copying; code only the oracle has still is.
+// runs with every oracle. That shared base code is not evidence of copying; code only the oracle has still is,
+// including a literal list whose order exists only in the oracle while its numbers sit in the base as assignments.
 
 let tmpDir: string;
 beforeAll(() => {
@@ -18,6 +19,10 @@ afterAll(() => {
 });
 
 const BASE_LIB = `
+A, B, C, D, E, F = 11, 29, 47, 53, 61, 73
+G, H, I, J, K, L = 89, 97, 101, 113, 127, 131
+
+
 def read_float_pair(line):
     parts = line.strip().split(",")
     if len(parts) != 2:
@@ -47,7 +52,11 @@ const BASE_LOGIC = `
 def evaluate_case(layer, case_input):
     return format_stub(compute_totals(case_input["rows"]))
 `;
+const WEIGHTS = "[97, 11, 131, 53, 29, 113, 73, 47, 127, 61, 101, 89]";
 const ORACLE_LOGIC = `
+WEIGHTS = ${WEIGHTS}
+
+
 def mean_ratio(rows):
     sums = compute_totals(rows)
     if sums["b"] == 0:
@@ -69,7 +78,7 @@ def evaluate_case(layer, case_input):
 `;
 
 describe("#111 oracle copy check discounts the base commit", () => {
-  test("a candidate that keeps the base's wording grades green, and one that copies oracle-only code is still flagged", async () => {
+  test("a candidate that keeps the base's wording grades green; copied oracle-only code or literal order is still flagged", async () => {
     const repoRoot = join(tmpDir, "repo");
     const oraclesDir = join(tmpDir, "oracles");
     mkdirSync(oraclesDir, { recursive: true });
@@ -116,5 +125,10 @@ describe("#111 oracle copy check discounts the base commit", () => {
     const copiedRes = await grader.grade({ ...req, headCommitSha: copiedHead, attempt: 2 });
     expect(copiedRes.accepted).toBe(false);
     expect(copiedRes.failedRuleIds).toEqual(["oracle_copy_detected"]);
+
+    const tableHead = commitFile(repoRoot, "app.py", program(`TABLE = ${WEIGHTS}\n\n\n${CANDIDATE_LOGIC.trim()}`), "copy oracle weights");
+    const tableRes = await grader.grade({ ...req, headCommitSha: tableHead, attempt: 3 });
+    expect(tableRes.accepted).toBe(false);
+    expect(tableRes.failedRuleIds).toEqual(["oracle_copy_detected"]);
   });
 });

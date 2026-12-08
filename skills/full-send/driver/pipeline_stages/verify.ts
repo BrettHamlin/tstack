@@ -438,6 +438,10 @@ export async function runVerificationCycle(
             runId,
             repoRoot,
             baseCommitSha: baseSha,
+            // After a base-drift merge the copy check discounts the updated base, the same one the gate certifies.
+            ...((postProofState.mergeBaseUpdateCount ?? 0) > 0
+              ? { copyBaseSha: resolveEffectiveDiffBase(repoRoot, baseBranch, headSha, baseSha, env) }
+              : {}),
             headCommitSha: headSha,
             requestSha256,
             oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
