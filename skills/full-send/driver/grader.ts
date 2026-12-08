@@ -1,7 +1,7 @@
 import { spawn as spawnNodeChild } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckoutAsync } from "./checker.ts";
@@ -469,6 +469,7 @@ export class KeytoolGrader implements Grader {
         args.push("--require-rules", normalizedRules.join(","));
       }
     }
+    let baseCopyDir: string | undefined;
     if (request.trackedFiles.length > 0) {
       args.push("--files", ...request.trackedFiles);
       if (mode === "oracle-grade" && request.oracleFiles && request.oracleFiles.length > 0) {
@@ -477,6 +478,10 @@ export class KeytoolGrader implements Grader {
           throw new Error(
             "KeytoolGrader (oracle-grade) --oracle-files requires at least one UTF-8 text file in trackedFiles.",
           );
+        }
+        baseCopyDir = mkdtempSync(join(tmpdir(), "keytool-copy-base-"));
+        for (const baseFile of writeBaseVersionsForCopyCheck(request.repoRoot, request.baseCommitSha, textCandidates, baseCopyDir)) {
+          args.push("--shared-file", baseFile);
         }
         args.push("--candidate-files", ...textCandidates, "--oracle-files", ...request.oracleFiles);
       }
@@ -489,7 +494,12 @@ export class KeytoolGrader implements Grader {
     }
     args.push("--json");
 
-    const res = await this.runCmd(args, request.repoRoot);
+    let res: KeytoolCommandResult;
+    try {
+      res = await this.runCmd(args, request.repoRoot);
+    } finally {
+      if (baseCopyDir) rmSync(baseCopyDir, { recursive: true, force: true });
+    }
     if (mode === "oracle-grade" && res.exitCode === 3) {
       const [oracleA, oracleB] = request.oracles;
       const report = parseOracleDisagreementReport(res.stdout, {
@@ -1167,6 +1177,38 @@ function filterUtf8TextTrackedFiles(repoRoot: string, trackedFiles: ReadonlyArra
     }
   }
   return textFiles;
+}
+
+/**
+ * Writes the base commit's version of each copy-checked file into `outDir` and returns the paths, for keytool's
+ * `--shared-file`. Oracles are built on the base code, so code the candidate keeps from the base is not evidence
+ * of copying an oracle (#111). Files with no base version, or a blank or non-UTF-8 one, are skipped. Names keep
+ * the original extension because keytool picks the comment syntax from it.
+ */
+export function writeBaseVersionsForCopyCheck(
+  repoRoot: string,
+  baseSha: string,
+  relPaths: ReadonlyArray<string>,
+  outDir: string,
+): string[] {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  mkdirSync(outDir, { recursive: true });
+  const written: string[] = [];
+  relPaths.forEach((rel, i) => {
+    const proc = Bun.spawnSync(["git", "show", `${baseSha}:${rel}`], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" });
+    if (proc.exitCode !== 0 || proc.stdout.includes(0)) return;
+    let text: string;
+    try {
+      text = decoder.decode(proc.stdout);
+    } catch {
+      return;
+    }
+    if (!text.trim()) return;
+    const out = join(outDir, `${i}-${basename(rel)}`);
+    writeFileSync(out, text, "utf8");
+    written.push(out);
+  });
+  return written;
 }
 
 function quotePosixShellArg(arg: string): string {
