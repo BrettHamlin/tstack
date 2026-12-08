@@ -135,8 +135,9 @@ export const HARNESS_STATE_PREFIX = "state.";
 /**
  * Compare per (seed, step); unmasked differences are grouped by op class + observation name.
  * Scenarios are stateful: once a persistent-state observation (`state.*`) differs in an allowed way, later steps of
- * the same seed inherit that requested change, so it is masked for the rest of the seed instead of reported as a
- * regression. Per-command observations (exit codes, output) are never carried forward.
+ * the same seed carry that allowance until candidate and base match again, checking each step's state transition
+ * (`prev -> curr`) against base instead of blindly masking it. Per-command observations (exit codes, output) are
+ * never carried forward.
  */
 function harnessVariantKey(op: string, obs: string, base: unknown, candidate: unknown): string {
   return canonical({ op, obs, base: canonical(base), candidate: canonical(candidate) });
@@ -149,6 +150,145 @@ function ownObs(obs: Readonly<Record<string, unknown>>, name: string): unknown {
 
 function isStructural(obs: string): boolean {
   return obs === "<step>" || obs === "<op>";
+}
+
+interface JsonObjectRep {
+  readonly rep: "object" | "json_string";
+  readonly obj: Readonly<Record<string, unknown>>;
+}
+
+function asJsonObject(value: unknown): JsonObjectRep | undefined {
+  if (isRecord(value)) return { rep: "object", obj: value };
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? { rep: "json_string", obj: parsed } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function numericDelta(prev: unknown, curr: unknown): number | undefined {
+  const pNum = typeof prev === "number" && Number.isFinite(prev);
+  const cNum = typeof curr === "number" && Number.isFinite(curr);
+  if (pNum && cNum) {
+    const d = curr - prev;
+    return Number.isFinite(d) ? d : undefined;
+  }
+  if (prev === undefined && cNum) return curr;
+  if (pNum && curr === undefined) return -prev;
+  return undefined;
+}
+
+function deltasEqual(a: number, b: number): boolean {
+  if (a === b) return true;
+  if (Number.isInteger(a) && Number.isInteger(b)) return false;
+  return Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+}
+
+function arrayMultisetDelta(
+  prev: unknown,
+  curr: unknown,
+): { readonly added: string[]; readonly removed: string[] } | undefined {
+  if (prev !== undefined && !Array.isArray(prev)) return undefined;
+  if (curr !== undefined && !Array.isArray(curr)) return undefined;
+  if (prev === undefined && curr === undefined) return undefined;
+  const counts = new Map<string, number>();
+  for (const item of prev ?? []) {
+    const k = canonical(item);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const added: string[] = [];
+  for (const item of curr ?? []) {
+    const k = canonical(item);
+    const n = counts.get(k) ?? 0;
+    if (n > 0) counts.set(k, n - 1);
+    else added.push(k);
+  }
+  const removed: string[] = [];
+  for (const [k, n] of counts) {
+    for (let i = 0; i < n; i++) removed.push(k);
+  }
+  if (added.length === 0 && removed.length === 0) return undefined;
+  added.sort();
+  removed.sort();
+  return { added, removed };
+}
+
+function objectTransitionsMatch(
+  bPrev: Readonly<Record<string, unknown>>,
+  bCurr: Readonly<Record<string, unknown>>,
+  cPrev: Readonly<Record<string, unknown>>,
+  cCurr: Readonly<Record<string, unknown>>,
+): boolean {
+  const keys = new Set([
+    ...Object.keys(bPrev),
+    ...Object.keys(bCurr),
+    ...Object.keys(cPrev),
+    ...Object.keys(cCurr),
+  ]);
+  for (const key of keys) {
+    const bp = ownObs(bPrev, key);
+    const bc = ownObs(bCurr, key);
+    const cp = ownObs(cPrev, key);
+    const cc = ownObs(cCurr, key);
+    const bpCanon = canonical(bp);
+    const bcCanon = canonical(bc);
+    const cpCanon = canonical(cp);
+    const ccCanon = canonical(cc);
+    const bChanged = bpCanon !== bcCanon;
+    const cChanged = cpCanon !== ccCanon;
+    if (!bChanged && !cChanged) continue;
+    if (bcCanon === ccCanon) continue;
+    if (!bChanged || !cChanged) return false;
+    if (bpCanon === cpCanon) return false;
+
+    const bothPrevRecords = isRecord(bp) && isRecord(cp);
+    const bothCurrRecords = isRecord(bc) && isRecord(cc);
+    if (
+      (bothPrevRecords || bothCurrRecords) &&
+      (bp === undefined || isRecord(bp)) &&
+      (bc === undefined || isRecord(bc)) &&
+      (cp === undefined || isRecord(cp)) &&
+      (cc === undefined || isRecord(cc))
+    ) {
+      if (objectTransitionsMatch(bp ?? {}, bc ?? {}, cp ?? {}, cc ?? {})) continue;
+      return false;
+    }
+
+    const bDelta = numericDelta(bp, bc);
+    const cDelta = numericDelta(cp, cc);
+    if (bDelta !== undefined && cDelta !== undefined && bDelta !== 0 && cDelta !== 0 && deltasEqual(bDelta, cDelta)) {
+      continue;
+    }
+
+    const bArr = arrayMultisetDelta(bp, bc);
+    const cArr = arrayMultisetDelta(cp, cc);
+    if (bArr && cArr && canonical(bArr) === canonical(cArr)) {
+      continue;
+    }
+
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Compare a step's state transition (`prev -> curr`) while an allowed `state.*` difference is carried.
+ * Plain JSON objects (direct or JSON-encoded strings) are compared key-by-key; opaque values compare whether
+ * the step changed the state at all.
+ */
+function stateTransitionMatches(bPrev: unknown, bCurr: unknown, cPrev: unknown, cCurr: unknown): boolean {
+  const bpo = asJsonObject(bPrev);
+  const bco = asJsonObject(bCurr);
+  const cpo = asJsonObject(cPrev);
+  const cco = asJsonObject(cCurr);
+  if (bpo && bco && cpo && cco && bpo.rep === bco.rep && bpo.rep === cpo.rep && bpo.rep === cco.rep) {
+    return objectTransitionsMatch(bpo.obj, bco.obj, cpo.obj, cco.obj);
+  }
+  return (canonical(bCurr) !== canonical(bPrev)) === (canonical(cCurr) !== canonical(cPrev));
 }
 
 /**
@@ -169,7 +309,7 @@ export function compareHarnessRuns(
   const opsBySeed = new Map<number, string[]>();
   const sigs = new Map<string, { signature: string; op: string; obs: string; count: number; variants: Map<string, HarnessVariant & { steps: string[] }>; example: HarnessSignature["example"] }>();
   let maskedCount = 0;
-  const carriedBySeed = new Map<number, Set<string>>();
+  const carriedBySeed = new Map<number, Map<string, { readonly base: unknown; readonly cand: unknown }>>();
   // Differences are collected first: whether an exemption applies depends on the signature's total variant count.
   const pending: Array<{ stepKey: string; op: string; obs: string; seed: number; step: number; opsLen: number; b: unknown; c: unknown; key: string }> = [];
   const variantsBySig = new Map<string, Set<string>>();
@@ -210,14 +350,20 @@ export function compareHarnessRuns(
       if (isAllowed(allowed, name, b.op)) {
         maskedCount++;
         if (name.startsWith(HARNESS_STATE_PREFIX)) {
-          if (carried) carried.add(name);
-          else carriedBySeed.set(b.seed, new Set([name]));
+          if (carried) carried.set(name, { base: bv, cand: cv });
+          else carriedBySeed.set(b.seed, new Map([[name, { base: bv, cand: cv }]]));
         }
         continue;
       }
-      if (carried?.has(name)) {
-        maskedCount++;
-        continue;
+      if (carried) {
+        const prev = carried.get(name);
+        if (prev) {
+          carried.set(name, { base: bv, cand: cv });
+          if (stateTransitionMatches(prev.base, bv, prev.cand, cv)) {
+            maskedCount++;
+            continue;
+          }
+        }
       }
       record(stepKey, b.op, name, b.seed, b.step, bv, cv);
     }

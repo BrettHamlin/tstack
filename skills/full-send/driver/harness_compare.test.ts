@@ -15,3 +15,102 @@ test("an allowed state change is not reported again on later steps of the same s
   expect(cmp.diffCount).toBe(3);
   expect(cmp.signatures.map((s) => `${s.signature}@${s.example.seed}`).sort()).toEqual(["add -> state.tally@3", "usage -> exit_code@1", "usage -> state.tally@2"]);
 });
+
+test("carried state checks per-step transitions for JSON objects and opaque values", () => {
+  const step = (seed: number, n: number, op: string, obs: Record<string, unknown>) => ({ seed, step: n, op, obs });
+  const allowed = [
+    { obs: "state.tally", when_op: ["clear"] },
+    { obs: "state.json", when_op: ["clear"] },
+    { obs: "state.raw", when_op: ["clear"] },
+  ];
+
+  // Working JSON object transitions after an allowed clear pass with 0 regressions:
+  // adding a new key `b`, incrementing the previously-cleared key `a` by +1, and a read-only `usage`.
+  const workingObj = compareHarnessRuns(
+    [
+      step(1, 0, "add", { "state.tally": { a: 1 } }),
+      step(1, 1, "clear", { "state.tally": { a: 1 } }),
+      step(1, 2, "add", { "state.tally": { a: 1, b: 1 } }),
+      step(1, 3, "add", { "state.tally": { a: 2, b: 1 } }),
+      step(1, 4, "usage", { "state.tally": { a: 2, b: 1 } }),
+    ],
+    [
+      step(1, 0, "add", { "state.tally": { a: 1 } }),
+      step(1, 1, "clear", { "state.tally": {} }),
+      step(1, 2, "add", { "state.tally": { b: 1 } }),
+      step(1, 3, "add", { "state.tally": { a: 1, b: 1 } }),
+      step(1, 4, "usage", { "state.tally": { a: 1, b: 1 } }),
+    ],
+    allowed,
+  );
+  expect(workingObj.diffCount).toBe(0);
+  expect(workingObj.signatures).toEqual([]);
+
+  // Broken JSON object transitions after an allowed clear are caught on the offending step only:
+  // seed 2: no-op `add b` on step 2 (step 3 `usage` stays clean); seed 3: wrong value `{ b: 2 }` on step 2;
+  // seed 4: JSON-stringified state object passes working `add b` on step 2 and catches no-op `add c` on step 3.
+  const brokenObj = compareHarnessRuns(
+    [
+      step(2, 0, "add", { "state.tally": { a: 1 } }),
+      step(2, 1, "clear", { "state.tally": { a: 1 } }),
+      step(2, 2, "add", { "state.tally": { a: 1, b: 1 } }),
+      step(2, 3, "usage", { "state.tally": { a: 1, b: 1 } }),
+      step(3, 0, "add", { "state.tally": { a: 1 } }),
+      step(3, 1, "clear", { "state.tally": { a: 1 } }),
+      step(3, 2, "add", { "state.tally": { a: 1, b: 1 } }),
+      step(4, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(4, 1, "clear", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(4, 2, "add", { "state.json": JSON.stringify({ a: 1, b: 1 }) }),
+      step(4, 3, "add", { "state.json": JSON.stringify({ a: 1, b: 1, c: 1 }) }),
+    ],
+    [
+      step(2, 0, "add", { "state.tally": { a: 1 } }),
+      step(2, 1, "clear", { "state.tally": {} }),
+      step(2, 2, "add", { "state.tally": {} }),
+      step(2, 3, "usage", { "state.tally": {} }),
+      step(3, 0, "add", { "state.tally": { a: 1 } }),
+      step(3, 1, "clear", { "state.tally": {} }),
+      step(3, 2, "add", { "state.tally": { b: 2 } }),
+      step(4, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(4, 1, "clear", { "state.json": JSON.stringify({}) }),
+      step(4, 2, "add", { "state.json": JSON.stringify({ b: 1 }) }),
+      step(4, 3, "add", { "state.json": JSON.stringify({ b: 1 }) }),
+    ],
+    allowed,
+  );
+  expect(brokenObj.diffCount).toBe(3);
+  expect(
+    brokenObj.signatures
+      .flatMap((s) => s.variants.flatMap((v) => v.steps.map((st) => `${s.signature}@${st}`)))
+      .sort(),
+  ).toEqual(["add -> state.json@4:3", "add -> state.tally@2:2", "add -> state.tally@3:2"]);
+
+  // Opaque non-JSON state carried after an allowed clear:
+  // step 2 (both unchanged) and step 3 (both changed) pass; step 4 (base changed, candidate unchanged)
+  // and step 5 (base unchanged, candidate changed) are caught as regressions.
+  const opaque = compareHarnessRuns(
+    [
+      step(5, 0, "add", { "state.raw": "a1" }),
+      step(5, 1, "clear", { "state.raw": "a1" }),
+      step(5, 2, "usage", { "state.raw": "a1" }),
+      step(5, 3, "add", { "state.raw": "a1,b1" }),
+      step(5, 4, "add", { "state.raw": "a1,b1,c1" }),
+      step(5, 5, "usage", { "state.raw": "a1,b1,c1" }),
+    ],
+    [
+      step(5, 0, "add", { "state.raw": "a1" }),
+      step(5, 1, "clear", { "state.raw": "" }),
+      step(5, 2, "usage", { "state.raw": "" }),
+      step(5, 3, "add", { "state.raw": "b1" }),
+      step(5, 4, "add", { "state.raw": "b1" }),
+      step(5, 5, "usage", { "state.raw": "b1,corrupt" }),
+    ],
+    allowed,
+  );
+  expect(opaque.diffCount).toBe(2);
+  expect(
+    opaque.signatures
+      .flatMap((s) => s.variants.flatMap((v) => v.steps.map((st) => `${s.signature}@${st}`)))
+      .sort(),
+  ).toEqual(["add -> state.raw@5:4", "usage -> state.raw@5:5"]);
+});
