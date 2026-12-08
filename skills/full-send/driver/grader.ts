@@ -5,7 +5,9 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckoutAsync } from "./checker.ts";
-import { findNonFiniteNumber } from "./codec.ts";
+import { findOverflowingFloat, NON_FINITE_MARKER } from "./codec.ts";
+import type { JournalStage } from "./journal_events.ts";
+import { type StopConvertible, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
@@ -71,6 +73,41 @@ export class GradeOracleDisagreementError extends Error {
     );
     this.name = "GradeOracleDisagreementError";
   }
+}
+
+/**
+ * A grade input or oracle result that is not a finite number (#106). JSON has no Infinity or NaN, so
+ * the value cannot be judged, repaired or arbitrated; the run stops with a classified, resumable reason.
+ */
+export class NonFiniteNumberError extends Error implements StopConvertible {
+  readonly stopReason = "non_finite_number" as const;
+  constructor(readonly detail: string) {
+    super(
+      `Hidden grading hit a value that is not a finite number: ${detail}. JSON has no Infinity or NaN, ` +
+        "so the key's generators and oracles must produce finite numbers only.",
+    );
+    this.name = "NonFiniteNumberError";
+  }
+
+  [TO_STOP_OUTCOME](stage: JournalStage, runId: string): StopOutcome {
+    return {
+      stage,
+      stopReason: this.stopReason,
+      question: `${this.message} Resume with \`fullsend resume ${runId}\`.`,
+      extra: { error: this.message },
+    };
+  }
+}
+
+/** Bare Infinity/NaN in keytool's stdout (Python's json.dumps of a non-finite float), named by the nearest case id. */
+function nonFiniteInKeytoolReport(stdout: string): string | undefined {
+  const m = /(?<=[\s:[,])-?(?:Infinity|NaN)(?=\s*[,\]}\n])/u.exec(stdout);
+  if (!m) return undefined;
+  const ids = [...stdout.slice(0, m.index).matchAll(/"id":\s*"([^"]+)"/gu)];
+  const id = ids.at(-1)?.[1];
+  const lineEnd = stdout.indexOf("\n", m.index);
+  const line = stdout.slice(stdout.lastIndexOf("\n", m.index) + 1, lineEnd === -1 ? undefined : lineEnd).trim();
+  return `${id ? `disagreement ${id} ` : ""}has ${line}`;
 }
 
 export interface GradeFailure {
@@ -214,6 +251,8 @@ function parseOracleDisagreementReport(
   try {
     raw = JSON.parse(stdout.trim());
   } catch (err) {
+    const nonFinite = nonFiniteInKeytoolReport(stdout);
+    if (nonFinite) throw new NonFiniteNumberError(`keytool.py oracle-grade ${nonFinite}`);
     throw new Error(
       `keytool.py oracle-grade exited 3 (DISAGREEMENTS) with invalid JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim()}`,
     );
@@ -510,6 +549,10 @@ export class KeytoolGrader implements Grader {
         stderrText && stdoutText && stderrText !== stdoutText
           ? `stderr=${stderrText}\nstdout=${stdoutText}`
           : stderrText || stdoutText;
+      const marked = detail.split("\n").find((l) => l.includes(NON_FINITE_MARKER));
+      if (marked) {
+        throw new NonFiniteNumberError(marked.slice(marked.indexOf(NON_FINITE_MARKER) + NON_FINITE_MARKER.length + 1).trim());
+      }
       throw new Error(`keytool.py ${mode} failed with exit ${res.exitCode}: ${detail}`);
     }
     let parsed: Record<string, unknown>;
@@ -927,14 +970,14 @@ export async function runJsonProtocolCommand(params: {
     if (!("value" in r)) {
       return { ok: false, reason: `${label} results[${i}] is missing required 'value' field.` };
     }
-    const nonFinite = findNonFiniteNumber(r.value, `results[${i}].value`);
-    if (nonFinite) {
-      return {
-        ok: false,
-        reason: `${label} ${nonFinite} is not a finite number. JSON has no Infinity or NaN, and a literal like 1e999 overflows to Infinity; return finite numbers only.`,
-      };
-    }
     values.push(r.value);
+  }
+  const overflow = findOverflowingFloat(stdout.trim());
+  if (overflow) {
+    return {
+      ok: false,
+      reason: `${label} output ${overflow} is a number literal that overflows to infinity. JSON has no Infinity or NaN; return finite numbers only.`,
+    };
   }
   return { ok: true, values, rawStdout: stdout.trim() };
 }

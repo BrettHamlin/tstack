@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mergeRawCasesWithPython, runSubprocessWithTimeout } from "./grader.ts";
+import { KeytoolGrader, mergeRawCasesWithPython, runJsonProtocolCommand, runSubprocessWithTimeout } from "./grader.ts";
 import { appendNextJournalEntry, replayJournal } from "./journal.ts";
+import { validateCheckerOutput } from "./schemas.ts";
 import { validateSingleInputGenerator } from "./stages.ts";
+import { errorToStop } from "./stop.ts";
 import { ThreadStalledError, TokenExpiredError } from "./t3.ts";
 import {
   SAMPLE_REQUEST,
@@ -680,17 +682,20 @@ describe("runKeyStage: reattached wall budget and missing progress baseline (Fix
 
 describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and generator isolation (Fix I)", () => {
 
-  test("#106: a generator input that overflows to Infinity stops the key stage as a protocol failure naming the case", async () => {
+  test("#106: non-finite numbers stop key and grade as classified errors naming the case; huge integers still pass", async () => {
     const specOutput = makeContractSpec(
       makeFnEntry("bonus", "bonus(x: number) -> number", '{"x": number}', "number"),
       [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 2 }) }],
     );
-    await withStageHarness("t106-nonfinite-input", { requestText: "Reject a bonus that is not finite.\n" }, async (h) => {
-      const overflowGen = [
+    const bigInt = "9".repeat(401);
+    const genPrinting = (inputJson: string) =>
+      [
         "import argparse",
         "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
-        'print(\'{"cases":[{"layer":"unit","rule":"R1","input":{"x":1e999}}]}\')',
+        `print('{"cases":[{"layer":"unit","rule":"R1","input":${inputJson}}]}')`,
       ].join("\n");
+    await withStageHarness("t106-nonfinite-input", { requestText: "Reject a bonus that is not finite.\n" }, async (h) => {
+      const overflowGen = genPrinting('{"x":1e999}');
       h.fake.setOutputHandler(
         routeKeyOutputs({
           protocolRepair: ({ isA }) => makeOracleArtifact(pyOracle(isA ? "1" : "2"), overflowGen),
@@ -698,10 +703,63 @@ describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and gen
           spec: () => specOutput,
         }),
       );
+      // Key stage: a classified, resumable stop naming the case, not a SyntaxError from the cross-check.
       const res = await h.runKey({ oracleCrossCheckSeeds: 1 });
       expect(res.status).toBe("key_oracle_protocol_failed");
       if (res.status !== "key_oracle_protocol_failed") throw new Error("expected key_oracle_protocol_failed");
-      expect(res.reason).toContain("case #0 input.x is not a finite number");
+      expect(res.reason).toContain("cases[0].input.x is a number literal that overflows to infinity");
+
+      // Grade-time draws go through the driver's input-gen wrapper, which refuses the same input with the marker.
+      const wrapper = join(h.runDir, "oracles", "input-gen-wrapper.py");
+      const drawn = Bun.spawnSync(["python3", wrapper, "--seed", "grade-1", "--attempt", "1"], { stdout: "pipe", stderr: "pipe" });
+      expect(drawn.exitCode).toBe(2);
+      expect(drawn.stderr.toString("utf8")).toContain("fullsend:non-finite-number: generator");
+      expect(drawn.stderr.toString("utf8")).toContain("case #0 input.x is not a finite number");
+
+      // keytool's failure on that draw, and a disagreement report carrying bare Infinity, are classified stops.
+      const keytoolOutputs = [
+        { exitCode: 2, stdout: "", stderr: `keytool: input-gen failed (exit 2): ${drawn.stderr.toString("utf8")}` },
+        { exitCode: 3, stdout: '{\n  "status": "DISAGREEMENTS",\n  "disagreements": [\n    {\n      "id": "D-0123456789",\n      "expected_a": Infinity,\n      "expected_b": 2\n    }\n  ]\n}', stderr: "" },
+      ];
+      for (const out of keytoolOutputs) {
+        const grader = new KeytoolGrader({ runnerCommand: "python3 runner.py", inputGen: `python3 ${wrapper}`, runCommand: async () => out });
+        const err = await catchError(() =>
+          grader.grade({
+            runId: h.runId,
+            repoRoot: h.repoDir,
+            baseCommitSha: h.baseSha,
+            headCommitSha: h.headSha1,
+            requestSha256: h.requestSha256,
+            oracles: [
+              { id: "oracle_a", family: "openai", provider: "codex", model: "m-a", runnerCommand: ["python3", "oracle_a.py"], oracleSha256: "1" },
+              { id: "oracle_b", family: "google", provider: "gemini", model: "m-b", runnerCommand: ["python3", "oracle_b.py"], oracleSha256: "2" },
+            ],
+            trackedFiles: [],
+            attempt: 1,
+          }),
+        );
+        const stop = errorToStop("grade", h.runId, err, { runDir: h.runDir, nextSeq: () => 1, writeAtomic: () => {} });
+        expect(stop.stopReason).toBe("non_finite_number");
+        expect(stop.question).toContain(out.exitCode === 2 ? "case #0 input.x" : "disagreement D-0123456789");
+      }
+
+      // A public fixture that would reach the oracles as null is refused by name.
+      expect(() =>
+        validateCheckerOutput("key_writer_a", makeContractSpec(specOutput.entry_point, [{ layer: "unit", rule: "R1", input_json: '{"x":1e999}' }])),
+      ).toThrow("public_fixtures[0].input_json has input.x that is not a finite number");
+
+      // Integers are exact in Python, so a 401-digit integer still passes generator and oracle checks.
+      const bigGen = join(h.runDir, "big_gen.py");
+      writeFileSync(bigGen, genPrinting(`{"x":${bigInt}}`));
+      const genRes = await validateSingleInputGenerator("python3", bigGen, "s:g0", 1);
+      expect(genRes.ok).toBe(true);
+      const oracleRes = await runJsonProtocolCommand({
+        argv: ["python3", "-c", `print('{"status":"ok","results":[{"ok":true,"value":${bigInt}}]}')`],
+        cwd: h.runDir,
+        fixtures: [{ layer: "unit", rule: "R1", input: { x: 2 } }],
+      });
+      expect(oracleRes.ok).toBe(true);
+      if (oracleRes.ok) expect(oracleRes.rawStdout).toContain(bigInt);
     });
   });
 

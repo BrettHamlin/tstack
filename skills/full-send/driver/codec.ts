@@ -9,28 +9,53 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/**
- * Path of the first non-finite number in a parsed JSON value, or undefined. JSON.parse reads an
- * overflowing literal such as `1e999` as Infinity, and Python reads it as inf, then writes it back
- * as bare `Infinity`, which is not JSON. Refusing it where the driver first parses keeps it out of
- * every later Python-to-JS hop.
- */
-export function findNonFiniteNumber(value: unknown, path: string): string | undefined {
-  if (typeof value === "number") return Number.isFinite(value) ? undefined : path;
+/** Marker the driver's Python helpers print when they refuse a non-finite number; the grader classifies on it. */
+export const NON_FINITE_MARKER = "fullsend:non-finite-number";
+
+function findPath(value: unknown, hit: (v: unknown) => boolean, path: string): string | undefined {
+  if (hit(value)) return path;
+  const join = (k: string) => (path ? `${path}.${k}` : k);
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
-      const found = findNonFiniteNumber(value[i], `${path}[${i}]`);
+      const found = findPath(value[i], hit, `${path}[${i}]`);
       if (found) return found;
     }
-    return undefined;
-  }
-  if (isRecord(value)) {
+  } else if (isRecord(value)) {
     for (const [key, child] of Object.entries(value)) {
-      const found = findNonFiniteNumber(child, `${path}.${key}`);
+      const found = findPath(child, hit, join(key));
       if (found) return found;
     }
   }
   return undefined;
+}
+
+/**
+ * Path of the first non-finite number in an already-parsed value. Use it where the value is later
+ * re-serialized by JavaScript, which writes Infinity (and any integer too large for a double) as null.
+ */
+export function findNonFiniteNumber(value: unknown, path: string): string | undefined {
+  return findPath(value, (v) => typeof v === "number" && !Number.isFinite(v), path);
+}
+
+/**
+ * Path of the first number in raw JSON text that Python's json module reads as a non-finite float:
+ * a literal with a fraction or exponent that overflows, such as `1e999`. Python then writes it back
+ * as bare `Infinity`, which is not JSON. Integer literals are exact in Python, so a huge integer is
+ * not reported. Returns undefined for text that is not JSON; the caller's own parse reports that.
+ */
+export function findOverflowingFloat(rawJson: string, path = ""): string | undefined {
+  const mark = {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson, ((_key: string, v: unknown, ctx?: { readonly source?: string }) =>
+      typeof v === "number" && !Number.isFinite(v) && /[.eE]/u.test(ctx?.source ?? ".") ? mark : v) as (
+      key: string,
+      v: unknown,
+    ) => unknown);
+  } catch {
+    return undefined;
+  }
+  return findPath(parsed, (v) => v === mark, path);
 }
 
 /**

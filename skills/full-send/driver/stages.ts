@@ -31,7 +31,7 @@ import {
   reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
-import { findNonFiniteNumber, isRecord, readString, readTrimmed } from "./codec.ts";
+import { findOverflowingFloat, isRecord, NON_FINITE_MARKER, readString, readTrimmed } from "./codec.ts";
 import {
   crossCheckOracleOutputsWithPython,
   mergeRawCasesWithPython,
@@ -523,11 +523,25 @@ function buildInputGenWrapperSource(
     "#!/usr/bin/env python3",
     "import argparse",
     "import json",
+    "import math",
     "import subprocess",
     "import sys",
     "",
     `GENERATORS = ${JSON.stringify(generators.map((g) => [g.runtime, g.scriptPath]))}`,
+    `NON_FINITE_MARKER = ${JSON.stringify(NON_FINITE_MARKER)}`,
     `REQUIRED_RULES = ${JSON.stringify([...requiredRules])}`,
+    "",
+    "# Python reads 1e999, Infinity and NaN as non-finite floats and would write them back as bare",
+    "# Infinity/NaN, which is not JSON. Integers stay exact, so only floats are refused.",
+    "def non_finite_path(v, path):",
+    "    if isinstance(v, float) and not math.isfinite(v):",
+    "        return path",
+    "    children = enumerate(v) if isinstance(v, list) else (v.items() if isinstance(v, dict) else ())",
+    "    for k, x in children:",
+    "        found = non_finite_path(x, f'{path}[{k}]' if isinstance(v, list) else f'{path}.{k}')",
+    "        if found:",
+    "            return found",
+    "    return None",
     "",
     "def main() -> int:",
     "    ap = argparse.ArgumentParser()",
@@ -547,9 +561,13 @@ function buildInputGenWrapperSource(
     "        if not isinstance(cases, list) or len(cases) == 0:",
     "            sys.stderr.write(f'generator {cmd} did not return a non-empty JSON list or {{\"cases\": [...]}}\\n')",
     "            return 2",
-    "        for c in cases:",
+    "        for i, c in enumerate(cases):",
     "            if not isinstance(c, dict):",
     "                sys.stderr.write('generator case must be an object\\n')",
+    "                return 2",
+    "            bad = non_finite_path(c.get('input'), 'input')",
+    "            if bad:",
+    "                sys.stderr.write(f'{NON_FINITE_MARKER}: generator {cmd} case #{i} {bad} is not a finite number (seed={args.seed}:g{idx}). JSON has no Infinity or NaN; generators must emit finite numbers only.\\n')",
     "                return 2",
     "            raw_layer = c.get('layer')",
     "            raw_rule = c.get('rule')",
@@ -605,6 +623,13 @@ function parseInputGeneratorCases(
       reason: opts.invalidJsonFormat(err instanceof Error ? err.message : String(err), rawStdout),
     };
   }
+  const overflow = findOverflowingFloat(rawStdout);
+  if (overflow) {
+    return {
+      ok: false,
+      reason: `${label} output ${overflow} is a number literal that overflows to infinity (seed=${seed}). JSON has no Infinity or NaN; emit finite numbers only.`,
+    };
+  }
   const rawCases = Array.isArray(parsed)
     ? parsed
     : isRecord(parsed) && Array.isArray(parsed.cases)
@@ -630,13 +655,6 @@ function parseInputGeneratorCases(
     }
     if (!isRecord(c.input)) {
       return { ok: false, reason: `${label} case #${i} 'input' must be a JSON object (${opts.inputNote}).` };
-    }
-    const nonFinite = findNonFiniteNumber(c.input, "input");
-    if (nonFinite) {
-      return {
-        ok: false,
-        reason: `${label} case #${i} ${nonFinite} is not a finite number (seed=${seed}). JSON has no Infinity or NaN, and a literal like 1e999 overflows to Infinity; emit finite numbers only.`,
-      };
     }
     rules.add(rule);
     cases.push({ layer, rule, input: c.input });
