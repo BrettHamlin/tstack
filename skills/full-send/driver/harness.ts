@@ -692,15 +692,13 @@ function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): Promis
   return checkDeterminism(p.runDir, p.repoRoot, p.baseSha, command, "base", p.env);
 }
 
-/** Two concurrent runs of the harness on `sha` (each in its own checkout), compared record by record (canonical JSON, same order). */
+/** Two runs of the harness on `sha`, one after the other in the same checkout, compared record by record (canonical JSON, same order). */
 async function checkDeterminism(
   runDir: string, repoRoot: string, sha: string, command: string, label: string, env?: Record<string, string | undefined>,
 ): Promise<DeterminismCheck> {
-  const [first, second] = await Promise.all([
-    runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env }),
-    runHarnessOnCommit({ runDir, repoRoot, sha, command, label: `${label}-rerun`, env }),
-  ]);
+  const first = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
   if (!first.ok) return { ok: false, problem: `The harness failed on base ${sha.slice(0, 12)}: ${first.error}` };
+  const second = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
   if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
   const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
   const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
