@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckoutAsync } from "./checker.ts";
+import { findNonFiniteNumber } from "./codec.ts";
 import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
@@ -925,6 +926,13 @@ export async function runJsonProtocolCommand(params: {
     }
     if (!("value" in r)) {
       return { ok: false, reason: `${label} results[${i}] is missing required 'value' field.` };
+    }
+    const nonFinite = findNonFiniteNumber(r.value, `results[${i}].value`);
+    if (nonFinite) {
+      return {
+        ok: false,
+        reason: `${label} ${nonFinite} is not a finite number. JSON has no Infinity or NaN, and a literal like 1e999 overflows to Infinity; return finite numbers only.`,
+      };
     }
     values.push(r.value);
   }

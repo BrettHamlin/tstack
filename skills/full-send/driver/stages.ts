@@ -31,7 +31,7 @@ import {
   reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
-import { isRecord, readString, readTrimmed } from "./codec.ts";
+import { findNonFiniteNumber, isRecord, readString, readTrimmed } from "./codec.ts";
 import {
   crossCheckOracleOutputsWithPython,
   mergeRawCasesWithPython,
@@ -630,6 +630,13 @@ function parseInputGeneratorCases(
     }
     if (!isRecord(c.input)) {
       return { ok: false, reason: `${label} case #${i} 'input' must be a JSON object (${opts.inputNote}).` };
+    }
+    const nonFinite = findNonFiniteNumber(c.input, "input");
+    if (nonFinite) {
+      return {
+        ok: false,
+        reason: `${label} case #${i} ${nonFinite} is not a finite number (seed=${seed}). JSON has no Infinity or NaN, and a literal like 1e999 overflows to Infinity; emit finite numbers only.`,
+      };
     }
     rules.add(rule);
     cases.push({ layer, rule, input: c.input });

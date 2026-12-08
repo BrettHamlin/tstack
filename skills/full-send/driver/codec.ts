@@ -10,6 +10,30 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Path of the first non-finite number in a parsed JSON value, or undefined. JSON.parse reads an
+ * overflowing literal such as `1e999` as Infinity, and Python reads it as inf, then writes it back
+ * as bare `Infinity`, which is not JSON. Refusing it where the driver first parses keeps it out of
+ * every later Python-to-JS hop.
+ */
+export function findNonFiniteNumber(value: unknown, path: string): string | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? undefined : path;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const found = findNonFiniteNumber(value[i], `${path}[${i}]`);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (isRecord(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      const found = findNonFiniteNumber(child, `${path}.${key}`);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Return a shallow object copy omitting keys whose value is strictly `undefined`.
  * Preserves `0`, `false`, `""`, and `null`.
  */

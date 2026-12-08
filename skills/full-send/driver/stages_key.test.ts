@@ -680,6 +680,31 @@ describe("runKeyStage: reattached wall budget and missing progress baseline (Fix
 
 describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and generator isolation (Fix I)", () => {
 
+  test("#106: a generator input that overflows to Infinity stops the key stage as a protocol failure naming the case", async () => {
+    const specOutput = makeContractSpec(
+      makeFnEntry("bonus", "bonus(x: number) -> number", '{"x": number}', "number"),
+      [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 2 }) }],
+    );
+    await withStageHarness("t106-nonfinite-input", { requestText: "Reject a bonus that is not finite.\n" }, async (h) => {
+      const overflowGen = [
+        "import argparse",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        'print(\'{"cases":[{"layer":"unit","rule":"R1","input":{"x":1e999}}]}\')',
+      ].join("\n");
+      h.fake.setOutputHandler(
+        routeKeyOutputs({
+          protocolRepair: ({ isA }) => makeOracleArtifact(pyOracle(isA ? "1" : "2"), overflowGen),
+          phase4b: ({ isA }) => makeOracleArtifact(pyOracle(isA ? "1" : "2"), overflowGen),
+          spec: () => specOutput,
+        }),
+      );
+      const res = await h.runKey({ oracleCrossCheckSeeds: 1 });
+      expect(res.status).toBe("key_oracle_protocol_failed");
+      if (res.status !== "key_oracle_protocol_failed") throw new Error("expected key_oracle_protocol_failed");
+      expect(res.reason).toContain("case #0 input.x is not a finite number");
+    });
+  });
+
   test("Fix I R2: isolates per-author generator failures, enforces 1 vs 1.0 / bool Python parity, and pins subprocess env", async () => {
     const specOutput = makeContractSpec(
       makeFnEntry("num_kind", "num_kind(x: number) -> number", '{"x": number}', "number"),
