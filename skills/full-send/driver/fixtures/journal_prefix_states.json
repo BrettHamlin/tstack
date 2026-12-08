@@ -1314,6 +1314,7 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",

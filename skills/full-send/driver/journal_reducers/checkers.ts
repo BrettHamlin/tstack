@@ -342,6 +342,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       lastItemCount: prev?.lastItemCount,
       preparedAt: nonEmpty(prev?.preparedAt),
       startedAt: nonEmpty(prev?.startedAt),
+      launchDispatched: readBool(p.launchDispatched) ?? prev?.launchDispatched,
       projectPreserved: prev?.projectPreserved === true || p.projectPreserved === true ? true : undefined,
       ...carriedRepairMetadata(prev),
       softCapRequested: prev?.softCapRequested,

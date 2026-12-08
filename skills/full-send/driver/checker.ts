@@ -1587,6 +1587,7 @@ export function recordDeferredCheckerCleanup(
       modelSelection,
       provider: modelSelection.provider,
       model: modelSelection.model,
+      ...(rec?.launchDispatched !== undefined ? { launchDispatched: rec.launchDispatched } : {}),
       ...(projectPreserved ? { projectPreserved: true } : {}),
       error: errorMsg,
     });
@@ -1880,6 +1881,8 @@ async function reconcileDispatchedPreparedChecker(
       scheduleTimer: options?.scheduleTimer,
     });
     if (!resolved.projectAlreadyGone && resolved.threadId) {
+      const preserveProject =
+        rec.projectPreserved === true || resolved.hasUnverifiedOtherThread || resolved.readCoverageUncertain;
       const nowMs = (options?.now ?? Date.now)();
       const startedWaitMs = rec.waitStartedAtMs ?? nowMs;
       const startedProgressMs = rec.lastProgressAtMs ?? startedWaitMs;
@@ -1902,6 +1905,7 @@ async function reconcileDispatchedPreparedChecker(
         ...(rec.family ? { family: rec.family } : {}),
         ...(rec.canonicalModel ? { canonicalModel: rec.canonicalModel } : {}),
         ...(rec.resolvedRoute !== undefined ? { resolvedRoute: rec.resolvedRoute } : {}),
+        ...(preserveProject ? { projectPreserved: true } : {}),
         waitStartedAtMs: startedWaitMs,
         lastProgressAtMs: startedProgressMs,
       });
@@ -2787,18 +2791,17 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       const effectiveModel = toModelSelection(effectiveRole);
       const effectiveRouteKey =
         "resolvedRoute" in effectiveRole ? resolvedRouteKey(effectiveRole.resolvedRoute) : undefined;
-      const isStalePrepared = (rec: CheckerRunRecord | undefined): boolean =>
-        rec?.status === "prepared" &&
-        !rec.threadId &&
-        rec.launchDispatched !== true &&
-        epoch > 0 &&
-        (!rec.modelSelection ||
-          !modelSelectionsEqual(rec.modelSelection, effectiveModel) ||
-          (rec.resolvedRoute !== undefined && resolvedRouteKey(rec.resolvedRoute) !== effectiveRouteKey));
       const isDifferentPreparedRoute = (rec: CheckerRunRecord): boolean =>
         !rec.modelSelection ||
         !modelSelectionsEqual(rec.modelSelection, effectiveModel) ||
         (rec.resolvedRoute !== undefined && resolvedRouteKey(rec.resolvedRoute) !== effectiveRouteKey);
+      const isStalePrepared = (rec: CheckerRunRecord | undefined): boolean =>
+        rec?.status === "prepared" &&
+        !rec.threadId &&
+        rec.launchDispatched === false &&
+        rec.projectPreserved !== true &&
+        epoch > 0 &&
+        isDifferentPreparedRoute(rec);
       const matchingPreparedEntriesFor = (
         checkers: Readonly<Record<string, CheckerRunRecord>>,
         parentCid: string,
@@ -2816,7 +2819,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       ): Promise<boolean> => {
         const entries = matchingPreparedEntriesFor(checkers, parentCid);
         for (const [cid, rec] of entries) {
-          if (rec.launchDispatched === true) {
+          if (rec.launchDispatched !== false) {
             const outcome = await reconcileDispatchedPreparedChecker(
               params.client,
               journalPath,
@@ -2869,17 +2872,56 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           const baseIsStalePrepared = isStalePrepared(initialReplayed?.checkers[baseCid]);
           attemptCid = baseIsStalePrepared ? `${baseCid}:e${epoch}` : params.clientRequestId;
         }
-        // On resume with route reassignment, reconcile any previously dispatched prepared attempt whose route changed
-        // (reattach if T3 accepted it, or clean up its project and dispatch under the new epoch request ID).
-        if (reassigned && initialReplayed) {
+        // On resume, reconcile any uncleaned prepared attempt before switching to a replacement epoch request ID
+        // (even when the epoch bump was already journaled before resume so `reassigned` is false). If the old
+        // project still exists and refuses non-forced deletion without a verified thread, fail closed instead of
+        // silently launching a replacement.
+        if (initialReplayed) {
           const initialEffectiveCid = attemptCid ?? baseCid;
-          const dispatchedChanged = matchingPreparedEntriesFor(initialReplayed.checkers, initialEffectiveCid).some(
-            ([, rec]) => rec.launchDispatched === true && isDifferentPreparedRoute(rec),
-          );
-          if (dispatchedChanged) {
-            const shouldReattach = await reconcileBeforeSwitchingFrom(initialReplayed.checkers, initialEffectiveCid);
-            if (!shouldReattach) {
-              attemptCid = epoch > 0 ? `${baseCid}:e${epoch}` : params.clientRequestId;
+          const priorParentCids = new Set<string>();
+          if (resumedEpoch && resumedEpoch.cid !== initialEffectiveCid) {
+            priorParentCids.add(resumedEpoch.cid);
+          }
+          if (baseCid !== initialEffectiveCid) {
+            priorParentCids.add(baseCid);
+          }
+          for (const [cid, rec] of Object.entries(initialReplayed.checkers)) {
+            if (rec.status !== "prepared" || rec.threadId || rec.cleanedUp) continue;
+            let parentCid: string | undefined;
+            if (cid === baseCid || cid.startsWith(`${baseCid}:resumed-`) || cid === `${baseCid}:cap-retry-2`) {
+              parentCid = baseCid;
+            } else if (cid.startsWith(`${baseCid}:e`)) {
+              const m = /^(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(
+                cid.slice(`${baseCid}:e`.length),
+              );
+              if (m) parentCid = `${baseCid}:e${m[1]}`;
+            }
+            if (parentCid && parentCid !== initialEffectiveCid) {
+              priorParentCids.add(parentCid);
+            }
+          }
+          let reattachedPriorCid: string | undefined;
+          for (const prevParentCid of priorParentCids) {
+            if (matchingPreparedEntriesFor(initialReplayed.checkers, prevParentCid).length > 0) {
+              const shouldReattach = await reconcileBeforeSwitchingFrom(initialReplayed.checkers, prevParentCid);
+              if (shouldReattach) {
+                reattachedPriorCid = prevParentCid;
+                break;
+              }
+            }
+          }
+          if (reattachedPriorCid !== undefined) {
+            attemptCid = reattachedPriorCid;
+          } else {
+            const dispatchedChanged = matchingPreparedEntriesFor(initialReplayed.checkers, initialEffectiveCid).some(
+              ([, rec]) =>
+                (rec.launchDispatched !== false || rec.projectPreserved === true) && isDifferentPreparedRoute(rec),
+            );
+            if (dispatchedChanged) {
+              const shouldReattach = await reconcileBeforeSwitchingFrom(initialReplayed.checkers, initialEffectiveCid);
+              if (!shouldReattach) {
+                attemptCid = epoch > 0 ? `${baseCid}:e${epoch}` : params.clientRequestId;
+              }
             }
           }
         }
@@ -3088,18 +3130,41 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           }
         }
       }
-      await cleanupCheckerResources(client, journalPath, params.runId, cachedCid, {
-        role,
-        briefId: brief.briefId,
-        briefSha256: brief.briefSha256,
-        requestSha256: brief.requestSha256,
-        baseSha: effectiveBaseSha,
-        commitSha,
-        projectId: existing.projectId,
-        checkoutDir: existing.checkoutDir,
-        modelSelection: recordedModelSelection,
-        shouldJournal: true,
-      });
+      if (existing.projectPreserved === true) {
+        try {
+          await cleanupCheckerResources(client, journalPath, params.runId, cachedCid, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            projectId: existing.projectId,
+            checkoutDir: existing.checkoutDir,
+            modelSelection: recordedModelSelection,
+            shouldJournal: true,
+            forceDelete: false,
+          });
+        } catch (cleanupErr) {
+          if (cleanupErr instanceof TokenExpiredError) {
+            throw cleanupErr;
+          }
+          // Project is deliberately preserved (e.g. unrelated thread observed); keep it intact.
+        }
+      } else {
+        await cleanupCheckerResources(client, journalPath, params.runId, cachedCid, {
+          role,
+          briefId: brief.briefId,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
+          commitSha,
+          projectId: existing.projectId,
+          checkoutDir: existing.checkoutDir,
+          modelSelection: recordedModelSelection,
+          shouldJournal: true,
+        });
+      }
       if (forbiddenErr) {
         throw forbiddenErr;
       }
@@ -3655,6 +3720,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             provider: attemptModelSelection.provider,
             model: attemptModelSelection.model,
             ...attemptProvenance,
+            ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
             waitStartedAtMs: startedWaitMs,
             lastProgressAtMs: startedProgressMs,
           });
@@ -4656,6 +4722,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         provider: attemptModelSelection.provider,
         model: attemptModelSelection.model,
         ...attemptProvenance,
+        ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
         ...(repairRequested ? { repairAttempted: true } : {}),
         output: validated,
       });
@@ -4795,7 +4862,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                     rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
                     scheduleTimer: params.scheduleTimer,
                   }
-                : {}),
+                : preserveProjectOnDefer
+                  ? { forceDelete: false }
+                  : {}),
             });
             cleanedUp = true;
           } catch (err) {
@@ -4807,9 +4876,25 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         }
         if (cleanupError) {
           if (primaryError === undefined) {
-            throw cleanupError;
-          }
-          if (preparedJournaled || startedJournaled) {
+            if (preserveProjectOnDefer && !(cleanupError instanceof TokenExpiredError)) {
+              if (preparedJournaled || startedJournaled) {
+                recordDeferredCheckerCleanup(journalPath, params.runId, clientRequestId, cleanupError, {
+                  role,
+                  briefId: brief.briefId,
+                  briefSha256: brief.briefSha256,
+                  requestSha256: brief.requestSha256,
+                  baseSha: effectiveBaseSha,
+                  commitSha,
+                  projectId,
+                  checkoutDir,
+                  modelSelection: attemptModelSelection,
+                  projectPreserved: true,
+                });
+              }
+            } else {
+              throw cleanupError;
+            }
+          } else if (preparedJournaled || startedJournaled) {
             recordDeferredCheckerCleanup(journalPath, params.runId, clientRequestId, cleanupError, {
               role,
               briefId: brief.briefId,

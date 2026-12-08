@@ -1356,6 +1356,300 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(replAcceptedRec?.cleanedUp).toBe(true);
         expect(replAcceptedRec?.projectId).toBeDefined();
         expect(fakeResume.projects.has(replAcceptedRec!.projectId!)).toBe(false);
+        // Integrity judge T-2e1476d0: assert original launch -> original project deletion -> replacement launch order.
+        const origLaunchIdx = fakeResume.calls.findIndex(
+          (c) => c.toolName === "t3_thread_launch" && c.args.clientRequestId === rlSameSlotRejectedCid,
+        );
+        const origDeleteIdx = fakeResume.calls.findIndex(
+          (c) =>
+            c.toolName === "t3_project_delete" &&
+            c.args.projectId === origRejectedRec!.projectId &&
+            c.args.force === false,
+        );
+        const replLaunchIdx = fakeResume.calls.findIndex(
+          (c) => c.toolName === "t3_thread_launch" && c.args.clientRequestId === `${rlSameSlotRejectedCid}:e9`,
+        );
+        expect(origLaunchIdx).toBeGreaterThanOrEqual(0);
+        expect(origDeleteIdx).toBeGreaterThan(origLaunchIdx);
+        expect(replLaunchIdx).toBeGreaterThan(origDeleteIdx);
+
+        // Sol R6 Blocker 1: Reattaching after an accepted 429 when the project contains an unrelated thread must
+        // carry projectPreserved through checker_started -> completion -> normal cleanup (forceDelete: false) so
+        // the project and unrelated thread are preserved instead of force-deleted.
+        const rlSameSlotUnrelatedCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:rl-same-slot-unrelated`;
+        const effLockEpoch9 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+        fakeResume.injectFault("t3_thread_launch", {
+          kind: "drop_after_launch",
+          status: 429,
+          message: "429 rate limited after launch accepted with unrelated thread",
+          remaining: 1,
+          match: (args) => String(args.clientRequestId ?? "") === rlSameSlotUnrelatedCid,
+        });
+        let unrelatedInjected = false;
+        let unrelatedBystanderThreadId = "";
+        const rlUnrelatedRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch9,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: rlSameSlotUnrelatedCid,
+          expectedEpoch: 9,
+          skipPreDispatchValidation: true,
+          rateLimitBackoffMs: 1,
+          sleep: async () => {
+            if (!unrelatedInjected) {
+              unrelatedInjected = true;
+              const prepProjectId = replayJournal(runPaths.journalPath).state.checkers[rlSameSlotUnrelatedCid]?.projectId;
+              expect(prepProjectId).toBeDefined();
+              const bystander = (await resumeClient.callTool("t3_thread_launch", {
+                projectId: prepProjectId!,
+                title: "Unrelated bystander thread in reattached project",
+                message: "preserve this thread",
+                clientRequestId: `unrelated-bystander-${runId}`,
+              })) as { threadId?: string };
+              unrelatedBystanderThreadId = String(bystander.threadId ?? "");
+              appendJournalEvent(runPaths.journalPath, {
+                runId,
+                type: "assignment_epoch",
+                stage: "key",
+                transitionId: `${runId}:routing:epoch:10`,
+                payload: {
+                  epoch: 10,
+                  snapshotId: "snap-dyn-e10",
+                  mode: "resolve_remaining",
+                  reason: "same_slot_route_change_during_accepted_429_with_unrelated",
+                  reassignedSlots: ["key_writer_a"],
+                  assignments: {
+                    key_writer_a: {
+                      ...v2Lock.roles.key_writer_a,
+                      provider: "openrouter",
+                      model: "deepseek-r2",
+                      canonicalModel: "deepseek/deepseek-r2",
+                      family: "cat-zeta",
+                      resolvedRoute: "route-kwa-e10-unrelated",
+                    },
+                  },
+                },
+              });
+            }
+          },
+        });
+        expect(unrelatedInjected).toBe(true);
+        expect(unrelatedBystanderThreadId.length).toBeGreaterThan(0);
+        expect(rlUnrelatedRes.clientRequestId).toBe(rlSameSlotUnrelatedCid);
+        expect(rlUnrelatedRes.reattached).toBe(true);
+        expect(rlUnrelatedRes.model).toBe("qwen-3-coder");
+        expect(launchRpcsFor(rlSameSlotUnrelatedCid)).toHaveLength(1);
+        const unrelatedRec = replayJournal(runPaths.journalPath).state.checkers[rlSameSlotUnrelatedCid];
+        expect(unrelatedRec?.status).toBe("completed");
+        expect(unrelatedRec?.cleanedUp).toBe(false);
+        expect(unrelatedRec?.projectPreserved).toBe(true);
+        expect(unrelatedRec?.projectId).toBeDefined();
+        expect(unrelatedRec?.checkoutDir).toBeDefined();
+        expect(existsSync(unrelatedRec!.checkoutDir!)).toBe(true);
+        expect(fakeResume.projects.has(unrelatedRec!.projectId!)).toBe(true);
+        expect(fakeResume.deletedProjectIds).not.toContain(unrelatedRec!.projectId!);
+        const unrelatedDeletes = fakeResume.calls.filter(
+          (c) => c.toolName === "t3_project_delete" && c.args.projectId === unrelatedRec!.projectId,
+        );
+        expect(unrelatedDeletes.length).toBeGreaterThan(0);
+        expect(unrelatedDeletes.every((c) => c.args.force === false)).toBe(true);
+        const listedAfterUnrelated = (await resumeClient.callTool("t3_thread_list", {
+          projectId: unrelatedRec!.projectId!,
+          limit: 50,
+          includeSubagents: true,
+        })) as { threads?: Array<{ threadId?: string; id?: string }> };
+        expect(
+          (listedAfterUnrelated.threads ?? []).some((t) => (t.threadId ?? t.id) === unrelatedBystanderThreadId),
+        ).toBe(true);
+        // Cached completion resume must also preserve the project without force-deleting.
+        const effLockEpoch10 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+        const unrelatedCachedRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch10,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: rlSameSlotUnrelatedCid,
+        });
+        expect(unrelatedCachedRes.clientRequestId).toBe(rlSameSlotUnrelatedCid);
+        expect(unrelatedCachedRes.reattached).toBe(true);
+        expect(fakeResume.projects.has(unrelatedRec!.projectId!)).toBe(true);
+        expect(
+          fakeResume.calls.filter(
+            (c) => c.toolName === "t3_project_delete" && c.args.projectId === unrelatedRec!.projectId && c.args.force === true,
+          ),
+        ).toHaveLength(0);
+
+        // Sol R6 Blocker 2: When an accepted 429 launch is hidden from t3_thread_list and non-forced project
+        // deletion fails (checker_cleanup_deferred), launchDispatched must be preserved across replay and resume
+        // must fail closed without silently launching a replacement under :e11 while the old project still exists.
+        const rlHiddenArchivedCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:rl-hidden-archived`;
+        fakeResume.injectFault("t3_thread_launch", {
+          kind: "drop_after_launch",
+          status: 429,
+          message: "429 rate limited after launch accepted before archive",
+          remaining: 1,
+          match: (args) => String(args.clientRequestId ?? "") === rlHiddenArchivedCid,
+        });
+        let hiddenArchivedSetup = false;
+        let hiddenAcceptedThreadId = "";
+        let hiddenErr1: unknown;
+        try {
+          await runChecker({
+            runId,
+            runDir: runPaths.runDir,
+            requestPath: runPaths.requestPath,
+            journalPath: runPaths.journalPath,
+            repoRoot: repoDir,
+            role: "key_writer_a",
+            commitSha: baseSha,
+            baseSha,
+            brief: keyBrief,
+            lock: effLockEpoch10,
+            baseLock: v2Lock,
+            capabilities: makeOpaqueCapabilities(),
+            client: resumeClient,
+            clientRequestId: rlHiddenArchivedCid,
+            expectedEpoch: 10,
+            skipPreDispatchValidation: true,
+            rateLimitBackoffMs: 1,
+            sleep: async () => {
+              if (!hiddenArchivedSetup) {
+                hiddenArchivedSetup = true;
+                const acceptedThread = fakeResume.launchedThreads.find((t) => t.clientRequestId === rlHiddenArchivedCid);
+                expect(acceptedThread).toBeDefined();
+                hiddenAcceptedThreadId = acceptedThread!.threadId;
+                fakeResume.setThreadState(hiddenAcceptedThreadId, { archived: true });
+                appendJournalEvent(runPaths.journalPath, {
+                  runId,
+                  type: "assignment_epoch",
+                  stage: "key",
+                  transitionId: `${runId}:routing:epoch:11`,
+                  payload: {
+                    epoch: 11,
+                    snapshotId: "snap-dyn-e11",
+                    mode: "resolve_remaining",
+                    reason: "same_slot_route_change_during_hidden_accepted_429",
+                    reassignedSlots: ["key_writer_a"],
+                    assignments: {
+                      key_writer_a: {
+                        ...v2Lock.roles.key_writer_a,
+                        provider: "openrouter",
+                        model: "qwen-3-coder",
+                        canonicalModel: "qwen/qwen-3-coder",
+                        family: "cat-alpha",
+                        resolvedRoute: "route-kwa-e11-hidden",
+                      },
+                    },
+                  },
+                });
+              }
+            },
+          });
+        } catch (err) {
+          hiddenErr1 = err;
+        }
+        expect(hiddenArchivedSetup).toBe(true);
+        expect(hiddenErr1).toBeInstanceOf(Error);
+        expect(String(hiddenErr1)).toMatch(/not empty/u);
+        const hiddenRecAfterRun1 = replayJournal(runPaths.journalPath).state.checkers[rlHiddenArchivedCid];
+        expect(hiddenRecAfterRun1?.status).toBe("prepared");
+        expect(hiddenRecAfterRun1?.cleanedUp).toBe(false);
+        expect(hiddenRecAfterRun1?.launchDispatched).toBe(true);
+        expect(hiddenRecAfterRun1?.projectPreserved).toBe(true);
+        expect(hiddenRecAfterRun1?.projectId).toBeDefined();
+        expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
+        expect(launchRpcsFor(`${rlHiddenArchivedCid}:e11`)).toHaveLength(0);
+        expect(launchRpcsFor(rlHiddenArchivedCid)).toHaveLength(1);
+
+        // Normal resume at epoch 11 while the accepted thread is still hidden must NOT treat the old attempt as
+        // undispatched or launch a replacement under :e11.
+        const effLockEpoch11 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+        let hiddenErr2: unknown;
+        try {
+          await runChecker({
+            runId,
+            runDir: runPaths.runDir,
+            requestPath: runPaths.requestPath,
+            journalPath: runPaths.journalPath,
+            repoRoot: repoDir,
+            role: "key_writer_a",
+            commitSha: baseSha,
+            baseSha,
+            brief: keyBrief,
+            lock: effLockEpoch11,
+            baseLock: v2Lock,
+            capabilities: makeOpaqueCapabilities(),
+            client: resumeClient,
+            clientRequestId: rlHiddenArchivedCid,
+          });
+        } catch (err) {
+          hiddenErr2 = err;
+        }
+        expect(hiddenErr2).toBeInstanceOf(Error);
+        expect(String(hiddenErr2)).toMatch(/not empty/u);
+        expect(launchRpcsFor(`${rlHiddenArchivedCid}:e11`)).toHaveLength(0);
+        expect(launchRpcsFor(rlHiddenArchivedCid)).toHaveLength(1);
+        expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
+        expect(
+          fakeResume.calls.filter(
+            (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId && c.args.force === true,
+          ),
+        ).toHaveLength(0);
+
+        // Once the hidden accepted thread becomes visible again, resume reattaches to it, scans its transcript,
+        // completes without launching :e11, and keeps the preserved project safe (no force delete).
+        fakeResume.setThreadState(hiddenAcceptedThreadId, { archived: false });
+        const hiddenResumed = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch11,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: rlHiddenArchivedCid,
+        });
+        expect(hiddenResumed.clientRequestId).toBe(rlHiddenArchivedCid);
+        expect(hiddenResumed.reattached).toBe(true);
+        expect(hiddenResumed.model).toBe("deepseek-r2");
+        expect(launchRpcsFor(`${rlHiddenArchivedCid}:e11`)).toHaveLength(0);
+        expect(launchRpcsFor(rlHiddenArchivedCid)).toHaveLength(1);
+        const hiddenRecFinal = replayJournal(runPaths.journalPath).state.checkers[rlHiddenArchivedCid];
+        expect(hiddenRecFinal?.status).toBe("completed");
+        expect(hiddenRecFinal?.transcriptScanned).toBe(true);
+        expect(hiddenRecFinal?.transcriptScanOk).toBe(true);
+        expect(hiddenRecFinal?.projectPreserved).toBe(true);
+        expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
+        expect(
+          fakeResume.calls.filter(
+            (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId && c.args.force === true,
+          ),
+        ).toHaveLength(0);
       } finally {
         await resumeClient.close();
         fakeResume.stop();

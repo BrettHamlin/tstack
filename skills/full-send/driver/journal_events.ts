@@ -445,6 +445,7 @@ export interface CheckerTranscriptScannedPayload extends CheckerBasePayload {
 export type CheckerCleanedUpPayload = CheckerBasePayload;
 
 export interface CheckerCleanupDeferredPayload extends CheckerBasePayload {
+  readonly launchDispatched?: boolean;
   readonly error: string;
 }
 
