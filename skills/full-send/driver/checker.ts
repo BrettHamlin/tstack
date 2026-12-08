@@ -1742,7 +1742,6 @@ interface RetainedThreadResolution {
 
 async function resolveRetainedCheckerThread(
   client: McpToolCaller,
-  rec: CheckerRunRecord,
   clientRequestId: string,
   projectId: string,
   options?: {
@@ -1818,16 +1817,12 @@ async function resolveRetainedCheckerThread(
     };
   }
 
-  const expectedTitle = formatExpectedCheckerTitle(
-    asCheckerRole(rec.role),
-    rec.briefId,
-    /(?:^|:)cap-retry-2(?::retry-\d+)?$/u.test(clientRequestId) ? 2 : 1,
-  );
   const cidMatches = listedThreads.filter((t) => t.clientRequestId === clientRequestId);
   let matched: T3ListedThread | undefined = cidMatches.length === 1 ? cidMatches[0] : undefined;
   let resolvedThreadRunId: string | undefined;
   let readCoverageUncertain = cidMatches.length > 1;
   if (!matched && cidMatches.length === 0) {
+    const runMatches: Array<{ readonly thread: T3ListedThread; readonly runId?: string }> = [];
     for (const candidate of listedThreads) {
       const candId = candidate.threadId ?? candidate.id;
       if (!candId) {
@@ -1841,23 +1836,20 @@ async function resolveRetainedCheckerThread(
         );
         const runMatch = read.recentRuns.find((r) => r.clientRequestId === clientRequestId);
         if (runMatch) {
-          matched = candidate;
-          if (runMatch.runId) resolvedThreadRunId = runMatch.runId;
-          break;
+          runMatches.push({
+            thread: candidate,
+            ...(runMatch.runId ? { runId: runMatch.runId } : {}),
+          });
         }
       } catch (readErr) {
         if (readErr instanceof TokenExpiredError) throw readErr;
         readCoverageUncertain = true;
       }
     }
-  }
-  if (!matched && cidMatches.length === 0) {
-    const titleMatches = listedThreads.filter(
-      (t) => t.title === expectedTitle && (!t.clientRequestId || t.clientRequestId === clientRequestId),
-    );
-    if (titleMatches.length === 1) {
-      matched = titleMatches[0];
-    } else if (titleMatches.length > 1) {
+    if (runMatches.length === 1) {
+      matched = runMatches[0]!.thread;
+      resolvedThreadRunId = runMatches[0]!.runId;
+    } else if (runMatches.length > 1) {
       readCoverageUncertain = true;
     }
   }
@@ -1902,7 +1894,7 @@ async function reconcileDispatchedPreparedChecker(
       : undefined);
 
   if (projectId) {
-    const resolved = await resolveRetainedCheckerThread(client, rec, clientRequestId, projectId, {
+    const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, {
       rpcTimeoutMs: options?.rpcTimeoutMs,
       scheduleTimer: options?.scheduleTimer,
     });
@@ -1992,6 +1984,7 @@ export async function cleanupRetainedChecker(
     rec.transcriptScanOk === false ? makeForbiddenErrorFromRecord(rec) : undefined;
   let resolvedProjectId: string | undefined = rec.projectId;
   let forceDeleteProject = rec.projectPreserved !== true;
+  let confirmedStoppedAndScannedClean = false;
   try {
     const projectId =
       rec.projectId ??
@@ -2014,14 +2007,14 @@ export async function cleanupRetainedChecker(
     // archived threads, any listing-recovered checker must persist projectPreserved: true BEFORE scanning and
     // use forceDelete: false so neither this run nor a post-crash resume can force-delete an archived thread.
     if (!resolvedThreadId && projectId) {
-      const resolved = await resolveRetainedCheckerThread(client, rec, clientRequestId, projectId, options);
+      const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, options);
       if (!resolved.projectAlreadyGone) {
         forceDeleteProject = false;
         if (resolved.listedThreads.length > 0) {
           resolvedThreadId = resolved.threadId;
           resolvedThreadRunId = resolved.threadRunId ?? resolvedThreadRunId;
         }
-        if (resolvedThreadId && rec.projectPreserved !== true) {
+        if (resolvedThreadId && (rec.projectPreserved !== true || !rec.threadId)) {
           if (rec.status === "prepared") {
             appendNextCheckerJournal(journalPath, runId, "checker_started", clientRequestId, {
               role: rec.role,
@@ -2064,7 +2057,7 @@ export async function cleanupRetainedChecker(
               model: rec.modelSelection.model,
               ...(rec.launchDispatched !== undefined ? { launchDispatched: rec.launchDispatched } : {}),
               projectPreserved: true,
-              error: `Recovered retained checker thread '${resolvedThreadId}' via t3_thread_list; preserving project against forced deletion.`,
+              error: `Recovered retained checker thread '${resolvedThreadId}' via clientRequestId; preserving project against forced deletion.`,
             });
           }
         }
@@ -2110,15 +2103,19 @@ export async function cleanupRetainedChecker(
           scheduleTimer: options?.scheduleTimer,
           stage: `checker:${rec.role}`,
         });
-        if (!scan.ok && !forbiddenErr) {
-          forbiddenErr = new CheckerForbiddenToolError({
-            role: asCheckerRole(rec.role),
-            threadId: resolvedThreadId,
-            clientRequestId,
-            projectId,
-            scannedItems: scan.scannedItems,
-            violations: scan.violations,
-          });
+        if (!scan.ok) {
+          if (!forbiddenErr) {
+            forbiddenErr = new CheckerForbiddenToolError({
+              role: asCheckerRole(rec.role),
+              threadId: resolvedThreadId,
+              clientRequestId,
+              projectId,
+              scannedItems: scan.scannedItems,
+              violations: scan.violations,
+            });
+          }
+        } else if (!forbiddenErr) {
+          confirmedStoppedAndScannedClean = true;
         }
       } catch (scanErr) {
         if (scanErr instanceof McpToolError && rec.transcriptScanned === true && rec.transcriptScanOk === true) {
@@ -2128,21 +2125,54 @@ export async function cleanupRetainedChecker(
         }
       }
     }
-    await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
-      role: rec.role,
-      briefId: rec.briefId,
-      briefSha256: rec.briefSha256,
-      requestSha256: rec.requestSha256 ?? "",
-      baseSha: rec.baseSha ?? rec.commitSha,
-      commitSha: rec.commitSha,
-      projectId,
-      checkoutDir: rec.checkoutDir,
-      modelSelection: rec.modelSelection,
-      shouldJournal: true,
-      forceDelete: forceDeleteProject,
-      ...(options?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
-      ...(options?.scheduleTimer ? { scheduleTimer: options.scheduleTimer } : {}),
-    });
+    try {
+      await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
+        role: rec.role,
+        briefId: rec.briefId,
+        briefSha256: rec.briefSha256,
+        requestSha256: rec.requestSha256 ?? "",
+        baseSha: rec.baseSha ?? rec.commitSha,
+        commitSha: rec.commitSha,
+        projectId,
+        checkoutDir: rec.checkoutDir,
+        modelSelection: rec.modelSelection,
+        shouldJournal: true,
+        forceDelete: forceDeleteProject,
+        ...(options?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
+        ...(options?.scheduleTimer ? { scheduleTimer: options.scheduleTimer } : {}),
+      });
+    } catch (cleanupErr) {
+      if (
+        !forceDeleteProject &&
+        confirmedStoppedAndScannedClean &&
+        !forbiddenErr &&
+        cleanupErr instanceof McpToolError &&
+        (rec.status === "prepared" || rec.status === "started")
+      ) {
+        // The retained checker thread was positively identified, confirmed interrupted, and scanned clean,
+        // while its project must be preserved (forceDelete: false). Retire the checker without deleting the
+        // preserved project or its checkout so disabled-harness resume proceeds cleanly.
+        appendNextCheckerJournal(journalPath, runId, "checker_cleaned_up", clientRequestId, {
+          role: rec.role,
+          briefId: rec.briefId,
+          briefSha256: rec.briefSha256,
+          requestSha256: rec.requestSha256 ?? "",
+          baseSha: rec.baseSha ?? rec.commitSha,
+          commitSha: rec.commitSha,
+          clientRequestId,
+          ...(projectId ? { projectId } : {}),
+          ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
+          ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+          ...(resolvedThreadRunId ? { threadRunId: resolvedThreadRunId } : {}),
+          modelSelection: rec.modelSelection,
+          provider: rec.modelSelection.provider,
+          model: rec.modelSelection.model,
+          projectPreserved: true,
+        });
+      } else {
+        throw cleanupErr;
+      }
+    }
   } catch (err) {
     if (err instanceof CheckerForbiddenToolError) throw err;
     recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err, {

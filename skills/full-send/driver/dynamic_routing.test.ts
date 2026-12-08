@@ -583,6 +583,7 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
       const keyBaseCid = `fullsend:${runId}:key:key_writer_a:${baseSha}`;
       const fakeResume = startFakeT3Server({
         capabilities: makeOpaqueCapabilities(),
+        exposeRunClientRequestId: true,
         outputHandler: () => ({
           status: "no_contract",
           oracle_command: null,
@@ -1661,9 +1662,26 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(drainLaunchCids()).toEqual([rlHiddenArchivedCid]);
         expect(drainLaunchedThreadCids()).toEqual([rlHiddenArchivedCid]);
 
-        // Normal resume at epoch 11 while the accepted thread is still hidden must NOT treat the old attempt as
-        // undispatched or launch a replacement under :e11.
+        // Sol R9 Blocker 1: even if a visible unrelated thread with the EXACT SAME title and NO clientRequestId
+        // exists while the accepted thread is archived, reconcileDispatchedPreparedChecker must NOT bind/reattach
+        // to the same-title bystander, must NOT launch :e11, and must keep preserving the project (force: false).
+        const hiddenAcceptedThread = fakeResume.launchedThreads.find((t) => t.threadId === hiddenAcceptedThreadId);
+        expect(hiddenAcceptedThread).toBeDefined();
+        const sameTitleBystander = (await resumeClient.callTool("t3_thread_launch", {
+          projectId: hiddenRecAfterRun1!.projectId!,
+          title: hiddenAcceptedThread!.title,
+          message: "unrelated same-title thread without clientRequestId",
+        })) as { threadId?: string };
+        const sameTitleBystanderId = String(sameTitleBystander.threadId ?? "");
+        expect(sameTitleBystanderId).not.toBe("");
+        expect(sameTitleBystanderId).not.toBe(hiddenAcceptedThreadId);
+        expect(drainLaunchCids()).toEqual([undefined]);
+        expect(drainLaunchedThreadCids()).toEqual([undefined]);
+
+        // Normal resume at epoch 11 while the accepted thread is still hidden must NOT bind the same-title bystander,
+        // treat the old attempt as undispatched, or launch a replacement under :e11.
         const effLockEpoch11 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+        const expectedHiddenDeleteRefusal2 = `MCP tool t3_project_delete failed: Project '${hiddenRecAfterRun1!.projectId!}' is not empty (2 thread(s) including archived); pass force=true to delete.`;
         let hiddenErr2: unknown;
         try {
           await runChecker({
@@ -1686,7 +1704,13 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           hiddenErr2 = err;
         }
         expect(hiddenErr2).toBeInstanceOf(Error);
-        expect((hiddenErr2 as Error).message).toBe(expectedHiddenDeleteRefusal);
+        expect((hiddenErr2 as Error).message).toBe(expectedHiddenDeleteRefusal2);
+        const hiddenRecAfterRun2 = replayJournal(runPaths.journalPath).state.checkers[rlHiddenArchivedCid];
+        expect(hiddenRecAfterRun2?.status).toBe("prepared");
+        expect(hiddenRecAfterRun2?.threadId).toBeUndefined();
+        expect(hiddenRecAfterRun2?.cleanedUp).toBe(false);
+        expect(hiddenRecAfterRun2?.projectPreserved).toBe(true);
+        expect(fakeResume.interruptedThreads.some((it) => it.threadId === sameTitleBystanderId)).toBe(false);
         expect(drainLaunchCids()).toEqual([]);
         expect(drainLaunchedThreadCids()).toEqual([]);
         expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
@@ -1716,6 +1740,7 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           clientRequestId: rlHiddenArchivedCid,
         });
         expect(hiddenResumed.clientRequestId).toBe(rlHiddenArchivedCid);
+        expect(hiddenResumed.threadId).toBe(hiddenAcceptedThreadId);
         expect(hiddenResumed.reattached).toBe(true);
         expect(hiddenResumed.model).toBe("deepseek-r2");
         expect(drainLaunchCids()).toEqual([]);
