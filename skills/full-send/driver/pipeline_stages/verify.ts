@@ -434,14 +434,17 @@ export async function runVerificationCycle(
                 ]
               : []),
           ];
+          const effectiveBaseSha =
+            (postProofState.mergeBaseUpdateCount ?? 0) > 0
+              ? resolveEffectiveDiffBase(repoRoot, baseBranch, headSha, baseSha, env)
+              : baseSha;
           return {
             runId,
             repoRoot,
             baseCommitSha: baseSha,
-            // After a base-drift merge the copy check discounts the updated base, the same one the gate certifies.
-            ...((postProofState.mergeBaseUpdateCount ?? 0) > 0
-              ? { copyBaseSha: resolveEffectiveDiffBase(repoRoot, baseBranch, headSha, baseSha, env) }
-              : {}),
+            // After a base-drift merge the copy check discounts and selects files against the updated base,
+            // matching the diff base the gate certifies.
+            ...((postProofState.mergeBaseUpdateCount ?? 0) > 0 ? { copyBaseSha: effectiveBaseSha } : {}),
             headCommitSha: headSha,
             requestSha256,
             oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
@@ -451,7 +454,7 @@ export async function runVerificationCycle(
             ...(resPath ? { resolutionsPath: resPath } : {}),
             requestPath: runPaths.requestPath,
             sharedFiles,
-            trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
+            trackedFiles: listExistingChangedFiles(repoRoot, effectiveBaseSha, headSha),
             attempt,
           };
         };
