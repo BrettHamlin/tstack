@@ -511,6 +511,16 @@ export class KeytoolGrader implements Grader {
     }
     if (res.exitCode !== 0 && res.exitCode !== 1) {
       const stderrText = res.stderr.trim();
+      if (
+        mode === "oracle-grade" &&
+        res.exitCode === 2 &&
+        stderrText.includes("--copy-base-ref") &&
+        stderrText.includes("unrecognized arguments")
+      ) {
+        throw new Error(
+          `KeytoolGrader requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref (resolved: ${this.opts.keytoolPath}). Update your installed b-stack answer-key skill or point TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.`,
+        );
+      }
       const stdoutText = res.stdout.trim();
       const detail =
         stderrText && stdoutText && stderrText !== stdoutText

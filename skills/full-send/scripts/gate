@@ -1271,6 +1271,17 @@ def cmd_record(args: argparse.Namespace) -> int:
             grade_cmd += ['--json']
             gproc = run(grade_cmd)
             if gproc.returncode != 0:
+                if (
+                    grade_mode == 'oracle-grade'
+                    and gproc.returncode == 2
+                    and '--copy-base-ref' in gproc.stderr
+                    and 'unrecognized arguments' in gproc.stderr
+                ):
+                    die(
+                        f'answer-key oracle-grade requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref '
+                        f'(resolved: {tool}). Update your installed b-stack answer-key skill or set TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.',
+                        1,
+                    )
                 die(f'answer-key {grade_mode} failed (exit {gproc.returncode}): {gproc.stderr.strip() or gproc.stdout.strip()}', 1)
             try:
                 rec_data = json.loads(gproc.stdout)
