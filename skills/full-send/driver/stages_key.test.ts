@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KeytoolGrader, mergeRawCasesWithPython, runJsonProtocolCommand, runSubprocessWithTimeout } from "./grader.ts";
@@ -8,6 +8,7 @@ import { validateCheckerOutput } from "./schemas.ts";
 import { validateSingleInputGenerator } from "./stages.ts";
 import { errorToStop } from "./stop.ts";
 import { ThreadStalledError, TokenExpiredError } from "./t3.ts";
+import { passingProofRunner, withPipelineScenario } from "./test_helpers/pipeline_scenario.ts";
 import {
   SAMPLE_REQUEST,
   canonicalizeJson,
@@ -753,13 +754,14 @@ describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and gen
       writeFileSync(bigGen, genPrinting(`{"x":${bigInt}}`));
       const genRes = await validateSingleInputGenerator("python3", bigGen, "s:g0", 1);
       expect(genRes.ok).toBe(true);
+      const expectedBigOracleJson = `{"status":"ok","results":[{"ok":true,"value":${bigInt}}]}`;
       const oracleRes = await runJsonProtocolCommand({
-        argv: ["python3", "-c", `print('{"status":"ok","results":[{"ok":true,"value":${bigInt}}]}')`],
+        argv: ["python3", "-c", `print(${JSON.stringify(expectedBigOracleJson)})`],
         cwd: h.runDir,
         fixtures: [{ layer: "unit", rule: "R1", input: { x: 2 } }],
       });
       expect(oracleRes.ok).toBe(true);
-      if (oracleRes.ok) expect(oracleRes.rawStdout).toContain(bigInt);
+      if (oracleRes.ok) expect(oracleRes.rawStdout).toBe(expectedBigOracleJson);
       // keytool reads only results[i].value, so an overflow in a field it ignores is not refused.
       const ignoredField = await runJsonProtocolCommand({
         argv: ["python3", "-c", `print('{"status":"ok","results":[{"ok":true,"value":1,"metadata":{"p":1e999}}]}')`],
@@ -768,6 +770,113 @@ describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and gen
       });
       expect(ignoredField.ok).toBe(true);
     });
+
+    // End-to-end grade: non-finite disagreement preserves draw seed across resume, and legacy locked
+    // runs validate draws before they can reach a strict JSON oracle.
+    const finiteGen = genPrinting('{"x":2}');
+    const nodeRunner =
+      'import { readFileSync } from "node:fs";\nconst cases = JSON.parse(readFileSync(0, "utf8")).cases;\nconsole.log(JSON.stringify({ status: "ok", results: cases.map(() => ({ ok: true, value: 1 })) }));\n';
+    const scenarioRoot = mkdtempSync(join(tmpdir(), "t106-grade-"));
+    try {
+      await withPipelineScenario(
+        scenarioRoot,
+        "seed-and-legacy",
+        {
+          branch: "feat/t106",
+          initialCommit: { file: "grade_runner.mjs", content: nodeRunner, message: "add grade runner" },
+          fakeT3: {
+            outputHandler: routeKeyOutputs({
+              phase4b: () => makeOracleArtifact(pyOracle("1"), finiteGen),
+              spec: () => specOutput,
+            }),
+          },
+        },
+        async (s) => {
+          const keytoolLogPath = join(s.caseDir, "keytool-calls.jsonl");
+          const modePath = join(s.caseDir, "keytool-mode.txt");
+          writeFileSync(modePath, "disagree");
+          const fakeKeytoolPath = join(s.caseDir, "fake_keytool_106.py");
+          writeFileSync(
+            fakeKeytoolPath,
+            `#!/usr/bin/env python3
+import json, shlex, subprocess, sys
+args = sys.argv[1:]
+get_one = lambda f: args[args.index(f) + 1] if f in args else ''
+mode = open(${JSON.stringify(modePath)}).read().strip()
+seed_arg = get_one('--seed')
+seed = seed_arg or 'seed-nonfinite-1'
+input_gen = get_one('--input-gen')
+open(${JSON.stringify(keytoolLogPath)}, 'a').write(json.dumps({'mode': mode, 'seed_arg': seed_arg, 'input_gen': input_gen}) + '\\n')
+if mode == 'disagree':
+    if seed == 'seed-nonfinite-1':
+        sys.stdout.write('{"status":"DISAGREEMENTS","draw_seed":"seed-nonfinite-1","disagreements":[{"id":"D-9999999999","input":{"x":2},"expected_a":Infinity,"expected_b":2}]}\\n')
+        sys.exit(3)
+    print(json.dumps({'accepted': True, 'commit_sha': get_one('--commit-sha'), 'draw_seed': seed, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'failing_rules': [], 'canary_leaked': False}))
+    sys.exit(0)
+gp = subprocess.run([*shlex.split(input_gen), '--seed', seed, '--attempt', get_one('--attempt') or '1'], capture_output=True, text=True)
+if gp.returncode != 0:
+    sys.stderr.write(f'keytool: input-gen failed (exit {gp.returncode}): {gp.stderr or gp.stdout}\\n')
+    sys.exit(2)
+# Simulate a strict JSON oracle receiving the raw drawn payload: bare Infinity would fail JSON.parse.
+sys.stderr.write('keytool: strict JSON oracle crashed on non-JSON input\\n')
+sys.exit(2)
+`,
+            { mode: 0o700 },
+          );
+          chmodSync(fakeKeytoolPath, 0o700);
+
+          const init = s.initRun({ requestBytes: Buffer.from("Reject a bonus that is not finite.\n", "utf8"), mode: "full" });
+          const commonOpts = {
+            env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath },
+            oracleCrossCheckSeeds: 1,
+            buildRunner: () => ({
+              headSha: s.headSha,
+              branch: "feat/t106",
+              gradeRunner: { runtime: "node" as const, entry: "grade_runner.mjs", argv: [] },
+            }),
+            proofRunner: passingProofRunner(["true"], "proof ok"),
+          };
+
+          const stopped1 = await s.run(commonOpts);
+          expect(stopped1.status).toBe("stopped");
+          expect(stopped1.runStopped?.stopReason).toBe("non_finite_number");
+          expect(stopped1.runStopped?.drawSeed).toBe("seed-nonfinite-1");
+          expect(stopped1.pinnedGradeDraws?.[`${s.headSha}:1`]).toBe("seed-nonfinite-1");
+
+          // Resuming must replay the exact pinned seed rather than drawing a new batch.
+          const stopped2 = await s.run(commonOpts);
+          expect(stopped2.status).toBe("stopped");
+          expect(stopped2.runStopped?.stopReason).toBe("non_finite_number");
+          expect(stopped2.runStopped?.drawSeed).toBe("seed-nonfinite-1");
+
+          // Legacy already-locked run: overwrite input-gen-wrapper.py with a pre-#106 wrapper that has no
+          // non-finite guard and emits bare Infinity from 1e999; verify.ts must catch it before oracles run.
+          const legacyWrapper = join(init.runPaths.runDir, "oracles", "input-gen-wrapper.py");
+          writeFileSync(
+            legacyWrapper,
+            '#!/usr/bin/env python3\nimport json\nprint(json.dumps(json.loads(\'{"cases":[{"layer":"unit","rule":"R1","input":{"x":1e999}}]}\')))\n',
+            { mode: 0o700 },
+          );
+          chmodSync(legacyWrapper, 0o700);
+          writeFileSync(modePath, "legacy-draw");
+
+          const stopped3 = await s.run(commonOpts);
+          expect(stopped3.status).toBe("stopped");
+          expect(stopped3.runStopped?.stopReason).toBe("non_finite_number");
+          expect(stopped3.runStopped?.drawSeed).toBe("seed-nonfinite-1");
+          expect(stopped3.runStopped?.question).toContain("case #0 input.x is not a finite number");
+
+          const ktCalls = readFileSync(keytoolLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l) as { mode: string; seed_arg: string; input_gen: string });
+          expect(ktCalls.map((c) => c.seed_arg)).toEqual(["", "seed-nonfinite-1", "seed-nonfinite-1"]);
+          expect(ktCalls[2]!.input_gen).toContain("input-gen-finite-guard.py");
+        },
+      );
+    } finally {
+      rmSync(scenarioRoot, { recursive: true, force: true });
+    }
   });
 
   test("Fix I R2: isolates per-author generator failures, enforces 1 vs 1.0 / bool Python parity, and pins subprocess env", async () => {

@@ -81,7 +81,10 @@ export class GradeOracleDisagreementError extends Error {
  */
 export class NonFiniteNumberError extends Error implements StopConvertible {
   readonly stopReason = "non_finite_number" as const;
-  constructor(readonly detail: string) {
+  constructor(
+    readonly detail: string,
+    readonly drawSeed?: string,
+  ) {
     super(
       `Hidden grading hit a value that is not a finite number: ${detail}. JSON has no Infinity or NaN, ` +
         "so the key's generators and oracles must produce finite numbers only.",
@@ -94,7 +97,10 @@ export class NonFiniteNumberError extends Error implements StopConvertible {
       stage,
       stopReason: this.stopReason,
       question: `${this.message} Resume with \`fullsend resume ${runId}\`.`,
-      extra: { error: this.message },
+      extra: {
+        error: this.message,
+        ...(this.drawSeed ? { drawSeed: this.drawSeed } : {}),
+      },
     };
   }
 }
@@ -115,21 +121,24 @@ def bad(v, path):
             return found
     return None
 report = json.loads(sys.stdin.read())
-for d in report.get('disagreements') or []:
+draw_seed = report.get('draw_seed') if isinstance(report, dict) and isinstance(report.get('draw_seed'), str) else None
+for d in (report.get('disagreements') if isinstance(report, dict) else None) or []:
     for field in ('input', 'expected_a', 'expected_b'):
         path = bad(d.get(field), field) if isinstance(d, dict) else None
         if path:
-            print(json.dumps({'id': str(d.get('id')), 'path': path}))
+            print(json.dumps({'id': str(d.get('id')), 'path': path, 'draw_seed': draw_seed}))
             sys.exit(0)
 print('null')
 `;
 
-function nonFiniteInKeytoolReport(stdout: string): string | undefined {
+function nonFiniteInKeytoolReport(stdout: string): { readonly detail: string; readonly drawSeed?: string } | undefined {
   const proc = Bun.spawnSync(["python3", "-c", NON_FINITE_REPORT_PY], { stdin: Buffer.from(stdout), stdout: "pipe", stderr: "pipe" });
   if (proc.exitCode !== 0) return undefined;
   try {
-    const hit = JSON.parse(proc.stdout.toString("utf8")) as { id: string; path: string } | null;
-    return hit ? `disagreement ${hit.id} has ${hit.path} that is not a finite number` : undefined;
+    const hit = JSON.parse(proc.stdout.toString("utf8")) as { id: string; path: string; draw_seed?: string | null } | null;
+    if (!hit) return undefined;
+    const drawSeed = typeof hit.draw_seed === "string" && hit.draw_seed.trim() ? hit.draw_seed.trim() : undefined;
+    return { detail: `disagreement ${hit.id} has ${hit.path} that is not a finite number`, ...(drawSeed ? { drawSeed } : {}) };
   } catch {
     return undefined;
   }
@@ -270,6 +279,7 @@ function parseOracleDisagreementReport(
     readonly familyA: string;
     readonly modelB: string;
     readonly familyB: string;
+    readonly drawSeed?: string;
   },
 ): OracleDisagreementReport {
   let raw: unknown;
@@ -277,7 +287,9 @@ function parseOracleDisagreementReport(
     raw = JSON.parse(stdout.trim());
   } catch (err) {
     const nonFinite = nonFiniteInKeytoolReport(stdout);
-    if (nonFinite) throw new NonFiniteNumberError(`keytool.py oracle-grade ${nonFinite}`);
+    if (nonFinite) {
+      throw new NonFiniteNumberError(`keytool.py oracle-grade ${nonFinite.detail}`, nonFinite.drawSeed ?? fallback.drawSeed);
+    }
     throw new Error(
       `keytool.py oracle-grade exited 3 (DISAGREEMENTS) with invalid JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim()}`,
     );
@@ -564,6 +576,7 @@ export class KeytoolGrader implements Grader {
         familyA: oracleA?.family ?? "unknown",
         modelB: oracleB?.model ?? "oracle_b",
         familyB: oracleB?.family ?? "unknown",
+        ...(effectiveSeed ? { drawSeed: effectiveSeed } : {}),
       });
       throw new GradeOracleDisagreementError(report);
     }
@@ -576,7 +589,12 @@ export class KeytoolGrader implements Grader {
           : stderrText || stdoutText;
       const marked = detail.split("\n").find((l) => l.includes(NON_FINITE_MARKER));
       if (marked) {
-        throw new NonFiniteNumberError(marked.slice(marked.indexOf(NON_FINITE_MARKER) + NON_FINITE_MARKER.length + 1).trim());
+        const seedMatch = marked.match(/\(seed=([^)]+?)(?::g\d+)?\)/u);
+        const nonFiniteSeed = seedMatch?.[1]?.trim() || effectiveSeed;
+        throw new NonFiniteNumberError(
+          marked.slice(marked.indexOf(NON_FINITE_MARKER) + NON_FINITE_MARKER.length + 1).trim(),
+          nonFiniteSeed,
+        );
       }
       throw new Error(`keytool.py ${mode} failed with exit ${res.exitCode}: ${detail}`);
     }

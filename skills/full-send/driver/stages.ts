@@ -601,6 +601,96 @@ function buildInputGenWrapperSource(
   ].join("\n");
 }
 
+function buildInputGenFiniteGuardSource(innerCommand: string): string {
+  return [
+    "#!/usr/bin/env python3",
+    "import json",
+    "import math",
+    "import shlex",
+    "import subprocess",
+    "import sys",
+    "",
+    `INNER_CMD = ${JSON.stringify(innerCommand)}`,
+    `NON_FINITE_MARKER = ${JSON.stringify(NON_FINITE_MARKER)}`,
+    "",
+    "def non_finite_path(v, path):",
+    "    if isinstance(v, float) and not math.isfinite(v):",
+    "        return path",
+    "    children = enumerate(v) if isinstance(v, list) else (v.items() if isinstance(v, dict) else ())",
+    "    for k, x in children:",
+    "        found = non_finite_path(x, f'{path}[{k}]' if isinstance(v, list) else f'{path}.{k}')",
+    "        if found:",
+    "            return found",
+    "    return None",
+    "",
+    "def main() -> int:",
+    "    args = sys.argv[1:]",
+    "    seed = ''",
+    "    for i, a in enumerate(args):",
+    "        if a == '--seed' and i + 1 < len(args):",
+    "            seed = args[i + 1]",
+    "            break",
+    "        if a.startswith('--seed='):",
+    "            seed = a.split('=', 1)[1]",
+    "            break",
+    "    proc = subprocess.run([*shlex.split(INNER_CMD), *args], capture_output=True, text=True)",
+    "    if proc.returncode != 0:",
+    "        if proc.stderr:",
+    "            sys.stderr.write(proc.stderr)",
+    "        if proc.stdout:",
+    "            sys.stdout.write(proc.stdout)",
+    "        return proc.returncode",
+    "    try:",
+    "        raw = json.loads(proc.stdout)",
+    "    except Exception:",
+    "        sys.stdout.write(proc.stdout)",
+    "        return 0",
+    "    cases = raw.get('cases') if isinstance(raw, dict) else raw",
+    "    if isinstance(cases, list):",
+    "        for i, c in enumerate(cases):",
+    "            if isinstance(c, dict):",
+    "                bad = non_finite_path(c.get('input'), 'input')",
+    "                if bad:",
+    "                    seed_suffix = f' (seed={seed})' if seed else ''",
+    "                    sys.stderr.write(f'{NON_FINITE_MARKER}: input-gen case #{i} {bad} is not a finite number{seed_suffix}. JSON has no Infinity or NaN; generators must emit finite numbers only.\\n')",
+    "                    return 2",
+    "    sys.stdout.write(proc.stdout)",
+    "    return 0",
+    "",
+    "if __name__ == '__main__':",
+    "    sys.exit(main())",
+    "",
+  ].join("\n");
+}
+
+/**
+ * Ensures grade-time draws from an already-locked input-gen command are checked for non-finite
+ * floats before keytool sends them to oracles (e.g. runs whose key locked before #106).
+ */
+export function ensureFiniteInputGenCommand(inputGenCommand: string, runDir: string): string {
+  const trimmed = inputGenCommand.trim();
+  if (!trimmed) return trimmed;
+  const oraclesDir = join(runDir, "oracles");
+  const wrapperPath = join(oraclesDir, "input-gen-wrapper.py");
+  const guardPath = join(oraclesDir, "input-gen-finite-guard.py");
+  if (trimmed === formatScriptCommand("python3", guardPath) && existsSync(guardPath)) {
+    return trimmed;
+  }
+  if (trimmed === formatScriptCommand("python3", wrapperPath) && existsSync(wrapperPath)) {
+    try {
+      if (readFileSync(wrapperPath, "utf8").includes(NON_FINITE_MARKER)) {
+        return trimmed;
+      }
+    } catch {
+      // Fall through to guard wrapper.
+    }
+  }
+  mkdirSync(oraclesDir, { recursive: true });
+  writeFileAtomic(guardPath, buildInputGenFiniteGuardSource(trimmed), 0o700);
+  chmodSync(guardPath, 0o700);
+  return formatScriptCommand("python3", guardPath);
+}
+
 export type SeededDrawResult =
   | { readonly ok: true; readonly cases: ReadonlyArray<PublicFixtureCase>; readonly rawStdout: string }
   | { readonly ok: false; readonly reason: string };
