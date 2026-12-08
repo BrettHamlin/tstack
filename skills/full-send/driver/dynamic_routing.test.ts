@@ -13,6 +13,7 @@ import {
   effectiveAssignment,
   effectiveThread,
   JOURNAL_SCHEMA_VERSION,
+  parseJournalFile,
   replayJournal,
   resolveRunPaths,
   sha256Bytes,
@@ -534,6 +535,36 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         },
       });
       expect(() => assertReservationEpochFresh(runPaths.journalPath, "key_writer_a", 0)).toThrow(StaleEpochFenceError);
+
+      // Two lanes reassigning at once (key lane + harness lane) commit one after the other, each on the epoch the
+      // other committed, never two records for the same epoch.
+      let route = 0;
+      const fakeRace = startFakeT3Server({
+        capabilities: makeOpaqueCapabilities(),
+        resolveModelsHandler: () => ({
+          ok: true,
+          status: "ok",
+          snapshotId: "snap-dyn-002",
+          assignments: { reviewer: { ...v2Lock.roles.reviewer, resolvedRoute: `route-race-${++route}` } },
+        }),
+      });
+      const raceClient = new McpClient({ mcpUrl: fakeRace.mcpUrl, token: fakeRace.token });
+      await raceClient.initialize();
+      try {
+        const reassign = () => validateAndReassignSlots({
+          runId, stage: "key", journalPath: runPaths.journalPath, client: raceClient, baseLock: v2Lock,
+          slots: ["reviewer"], forceReassignReason: "race",
+        });
+        const epochs = (await Promise.all([reassign(), reassign()])).map((r) => r.epoch);
+        expect(epochs).toEqual([2, 3]);
+        const recorded = parseJournalFile(runPaths.journalPath).entries
+          .filter((e) => e.type === "assignment_epoch")
+          .map((e) => (e.payload as { epoch: number }).epoch);
+        expect(recorded).toEqual([1, 2, 3]);
+      } finally {
+        await raceClient.close();
+        fakeRace.stop();
+      }
     } finally {
       await client.close();
       fake.stop();

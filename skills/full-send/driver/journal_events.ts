@@ -992,6 +992,8 @@ export interface RunStoppedPayload extends RunStoppedBase {
   readonly checkoutDir?: string;
   readonly scannedItems?: number;
   readonly violations?: ReadonlyArray<CheckerForbiddenToolViolation>;
+  /** Harness checkers kept for resume (live remote thread) when a key-lane stop won over the harness lane. */
+  readonly pendingHarnessCheckers?: ReadonlyArray<string>;
 }
 
 export interface RunStoppedRecord extends RunStoppedBase {

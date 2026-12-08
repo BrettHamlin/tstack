@@ -33,7 +33,8 @@ const contractKeyOut = {
 const harnessOut = {
   harness: "provided",
   command: "sh \"$HARNESS_DIR/h.sh\"",
-  files: [{ path: "h.sh", content: "printf '{\"seed\":1,\"step\":0,\"op\":\"read\",\"obs\":{\"v\":\"%s\"}}\\n' \"$(cat app.ts)\"\n" }],
+  // Reads stdin first: the harness must get EOF on stdin, as it did under spawnSync, not hang until the run timeout.
+  files: [{ path: "h.sh", content: "cat >/dev/null\nprintf '{\"seed\":1,\"step\":0,\"op\":\"read\",\"obs\":{\"v\":\"%s\"}}\\n' \"$(cat app.ts)\"\n" }],
   allowed: [],
   reason: "Reads the answer export.",
 };
@@ -70,6 +71,7 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
 
     // Drained: the harness lane decided before the stop, and none of its checkers is left running.
     const stopSeq = stopped.runStopped!.stoppedSeq;
+    expect(parseJournalFile(journalPath).entries.find((e) => e.seq === stopSeq)!.payload).not.toHaveProperty("pendingHarnessCheckers");
     expect(entries.find((e) => e.type === "harness_decided")!.seq).toBeLessThan(stopSeq);
     const harnessCheckers = Object.values(stopped.checkers).filter((c) => isHarnessCid(c.clientRequestId));
     expect(harnessCheckers.map((c) => c.status).sort()).toEqual(["completed", "completed"]);

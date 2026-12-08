@@ -449,7 +449,7 @@ function runShell(
   opts: { readonly cwd?: string; readonly env?: Record<string, string | undefined>; readonly timeout?: number; readonly maxBuffer?: number } = {},
 ): Promise<{ readonly status: number | null; readonly signal: string | null; readonly stdout: string; readonly stderr: string }> {
   return new Promise((resolve) => {
-    execFile("/bin/sh", [...args], { encoding: "utf8", ...opts }, (err, stdout, stderr) => {
+    const child = execFile("/bin/sh", [...args], { encoding: "utf8", ...opts }, (err, stdout, stderr) => {
       const e = err as ExecFileException | null;
       resolve({
         status: e ? (typeof e.code === "number" ? e.code : null) : 0,
@@ -458,6 +458,8 @@ function runShell(
         stderr: stderr ?? "",
       });
     });
+    // spawnSync gave the child an empty stdin; a harness that reads stdin must see EOF, not hang until the timeout.
+    child.stdin?.end();
   });
 }
 
