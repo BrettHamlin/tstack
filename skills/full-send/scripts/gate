@@ -1279,7 +1279,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                 ):
                     die(
                         f'answer-key oracle-grade requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref '
-                        f'(resolved: {tool}). Update your installed b-stack answer-key skill or set TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.',
+                        f'(resolved: {kt}). Update your installed b-stack answer-key skill or set TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.',
                         1,
                     )
                 die(f'answer-key {grade_mode} failed (exit {gproc.returncode}): {gproc.stderr.strip() or gproc.stdout.strip()}', 1)

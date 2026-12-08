@@ -518,7 +518,7 @@ export class KeytoolGrader implements Grader {
         stderrText.includes("unrecognized arguments")
       ) {
         throw new Error(
-          `KeytoolGrader requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref (resolved: ${this.opts.keytoolPath}). Update your installed b-stack answer-key skill or point TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.`,
+          `KeytoolGrader requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref (resolved: ${keytoolPath}). Update your installed b-stack answer-key skill or point TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.`,
         );
       }
       const stdoutText = res.stdout.trim();
