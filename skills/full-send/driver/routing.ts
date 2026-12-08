@@ -798,6 +798,7 @@ export async function executeWithSlotFailover<T>(params: {
     readonly role: RoleLockConfig;
     readonly epoch: number;
     readonly reassigned: boolean;
+    readonly rateLimitRetry?: boolean;
   }) => Promise<T>;
 }): Promise<T> {
   if (!isDynamicLock(params.baseLock)) {
@@ -836,6 +837,7 @@ export async function executeWithSlotFailover<T>(params: {
 
   let failovers = 0;
   let rateLimitRetries = 0;
+  let isRateLimitRetry = false;
 
   while (true) {
     const state = replayJournalIfPresent(params.journalPath);
@@ -844,7 +846,7 @@ export async function executeWithSlotFailover<T>(params: {
     const v2 = "canonicalModel" in role ? role : undefined;
 
     try {
-      return await params.run({ lock: currentLock, role, epoch: currentEpoch, reassigned });
+      return await params.run({ lock: currentLock, role, epoch: currentEpoch, reassigned, rateLimitRetry: isRateLimitRetry });
     } catch (err) {
       if (err instanceof RouteFailoverStopError) throw err;
 
@@ -863,6 +865,7 @@ export async function executeWithSlotFailover<T>(params: {
         currentLock = refreshed.lock;
         currentEpoch = refreshed.epoch;
         reassigned = true;
+        isRateLimitRetry = false;
         continue;
       }
 
@@ -883,6 +886,7 @@ export async function executeWithSlotFailover<T>(params: {
           resetAt: classified.resetAt,
         })).catch(() => {});
         await sleepFn(rateLimitBackoffMs * Math.pow(2, rateLimitRetries - 1));
+        isRateLimitRetry = true;
         continue;
       }
 
@@ -965,6 +969,7 @@ export async function executeWithSlotFailover<T>(params: {
         currentLock = reassignedRes.lock;
         currentEpoch = reassignedRes.epoch;
         reassigned = true;
+        isRateLimitRetry = false;
       } catch (reassignErr) {
         if (reassignErr instanceof RouteFailoverStopError) {
           if (escalatedClass === "quota_exhausted" && reassignErr.stopReason !== "quota_exhausted_resumable") {

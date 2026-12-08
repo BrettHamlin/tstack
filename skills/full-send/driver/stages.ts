@@ -61,6 +61,7 @@ import {
   type ReplayedRunState,
   replayJournalIfPresent,
   type ReviewRoundRecord,
+  type CheckerRunRecord,
   type RoutingStateRecord,
   writeFileAtomic,
 } from "./journal.ts";
@@ -128,6 +129,8 @@ export interface RunKeyStageParams {
   readonly baseSha: string;
   readonly expectedRequestSha256: string;
   readonly lock: LockFile;
+  /** Immutable epoch-0 base lock when `lock` is an already-reassigned effective lock. */
+  readonly baseLock?: LockFile;
   readonly capabilities: OrchestratorCapabilities;
   readonly client: McpToolCaller;
   /**
@@ -917,10 +920,16 @@ function buildKeyStageResult(
   return { status: "key_writer_disagreement", baseSha, requestSha256, keyWriterA, keyWriterB, replayed };
 }
 
+function extractCheckerEpoch(clientRequestId: string): number | undefined {
+  const m = /:e(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(clientRequestId);
+  return m ? Number(m[1]) : undefined;
+}
+
 export function assertReplayedKeyStageValid(
   record: KeyStageRecord,
-  params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock"> & {
+  params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock" | "baseLock"> & {
     readonly routing?: RoutingStateRecord;
+    readonly checkers?: Readonly<Record<string, CheckerRunRecord>>;
   },
 ): void {
   if (record.baseSha !== params.baseSha || record.requestSha256 !== params.expectedRequestSha256) {
@@ -928,26 +937,61 @@ export function assertReplayedKeyStageValid(
       `Journaled key_stage_decided disagrees with requested run (baseSha=${record.baseSha}/${params.baseSha}, requestSha256=${record.requestSha256}/${params.expectedRequestSha256}).`,
     );
   }
-  const lockA = requireSlotConfig(params.lock, "key_writer_a");
-  const lockB = requireSlotConfig(params.lock, "key_writer_b");
-  const validForSlot = (slot: "key_writer_a" | "key_writer_b", baseCfg: typeof lockA) => {
-    const configs = [baseCfg];
-    if (isDynamicLock(params.lock)) {
-      for (const epochRec of params.routing?.epochs ?? []) {
-        const assigned = epochRec.assignments[slot];
-        if (assigned) configs.push(assigned);
-      }
-    }
-    return configs;
-  };
-  const matchesSlot = (
+  const baseLock = params.baseLock ?? params.lock;
+  const lockA = requireSlotConfig(baseLock, "key_writer_a");
+  const lockB = requireSlotConfig(baseLock, "key_writer_b");
+  const matchesConfig = (
     writer: KeyWriterDecisionSummary,
-    configs: ReadonlyArray<{ readonly family: string; readonly provider: string; readonly model: string }>,
-  ): boolean =>
-    configs.some((c) => writer.family === c.family && writer.provider === c.provider && writer.model === c.model);
+    c: { readonly family: string; readonly provider: string; readonly model: string } | undefined,
+  ): boolean => Boolean(c && writer.family === c.family && writer.provider === c.provider && writer.model === c.model);
+  const validateWriter = (
+    writer: KeyWriterDecisionSummary,
+    slot: "key_writer_a" | "key_writer_b",
+    baseCfg: typeof lockA,
+  ): boolean => {
+    if (!isDynamicLock(baseLock)) {
+      return matchesConfig(writer, baseCfg);
+    }
+    const allSlotConfigs = [
+      baseCfg,
+      ...(params.routing?.epochs ?? []).map((e) => e.assignments[slot]).filter((a): a is NonNullable<typeof a> => Boolean(a)),
+    ];
+    if (writer.briefId === "refactor-part" && record.decision === "skipped_no_contract") {
+      return allSlotConfigs.some((c) => matchesConfig(writer, c));
+    }
+    const acceptedAttempts = Object.values(params.checkers ?? {}).filter(
+      (c) =>
+        c.role === slot &&
+        c.status === "completed" &&
+        c.transcriptScanOk !== false &&
+        c.briefId === writer.briefId &&
+        c.briefSha256 === writer.briefSha256 &&
+        (c.baseSha === undefined || c.baseSha === record.baseSha) &&
+        c.commitSha === record.baseSha &&
+        (c.requestSha256 === undefined || c.requestSha256 === record.requestSha256),
+    );
+    return acceptedAttempts.some((attempt) => {
+      const attemptProvider = attempt.modelSelection?.provider ?? attempt.provider;
+      const attemptModel = attempt.modelSelection?.model ?? attempt.model;
+      if (attemptProvider !== writer.provider || attemptModel !== writer.model) {
+        return false;
+      }
+      const explicitEpoch = extractCheckerEpoch(attempt.clientRequestId);
+      if (explicitEpoch !== undefined) {
+        let epochCfg = baseCfg;
+        for (const e of params.routing?.epochs ?? []) {
+          if (e.epoch <= explicitEpoch && e.assignments[slot]) {
+            epochCfg = e.assignments[slot]!;
+          }
+        }
+        return matchesConfig(writer, epochCfg);
+      }
+      return allSlotConfigs.some((c) => matchesConfig(writer, c));
+    });
+  };
   if (
-    !matchesSlot(record.keyWriterA, validForSlot("key_writer_a", lockA)) ||
-    !matchesSlot(record.keyWriterB, validForSlot("key_writer_b", lockB))
+    !validateWriter(record.keyWriterA, "key_writer_a", lockA) ||
+    !validateWriter(record.keyWriterB, "key_writer_b", lockB)
   ) {
     throw new PipelineInvariantError("Journaled key_stage_decided writer models/families disagree with lock file.");
   }
@@ -1059,6 +1103,7 @@ async function runOneKeyWriter(
       requestSha256: brief.requestSha256 || params.expectedRequestSha256,
     },
     lock: dispatchOpts?.lockOverride ?? params.lock,
+    baseLock: params.baseLock ?? params.lock,
     capabilities: params.capabilities,
     client: params.client,
     clientRequestId,
@@ -1074,14 +1119,15 @@ async function runOneKeyWriter(
     ...(dispatchOpts?.skipPreDispatchValidation ? { skipPreDispatchValidation: true } : {}),
   });
   const postState = replayJournalIfPresent(journalPath);
+  const baseLock = params.baseLock ?? params.lock;
   const matchedAssignment = [
     ...(postState?.routing?.epochs ?? []).map((e) => e.assignments[role]),
-    getSlotConfig(params.lock, role),
+    getSlotConfig(baseLock, role),
   ].find((a) => a && a.provider === checked.provider && a.model === checked.model);
   const resolvedFamily =
     matchedAssignment?.family ??
-    (postState ? effectiveAssignment(postState, role, params.lock)?.family : undefined) ??
-    requireSlotConfig(params.lock, role).family;
+    (postState ? effectiveAssignment(postState, role, baseLock)?.family : undefined) ??
+    requireSlotConfig(baseLock, role).family;
   return {
     role,
     family: resolvedFamily,
@@ -1111,6 +1157,7 @@ type KeyOracleCheckerContext = Pick<
   | "baseSha"
   | "expectedRequestSha256"
   | "lock"
+  | "baseLock"
   | "capabilities"
   | "client"
   | "timeoutMs"
@@ -1167,6 +1214,7 @@ async function runKeyOracleAuthorWithIds(
       requestSha256: brief.requestSha256 || ctx.expectedRequestSha256,
     },
     lock: dispatchOpts?.lockOverride ?? ctx.lock,
+    baseLock: ctx.baseLock ?? ctx.lock,
     capabilities: ctx.capabilities,
     client: ctx.client,
     clientRequestId,
@@ -1525,6 +1573,7 @@ export async function resolveOracleDisagreementsWithArbiter(
       requestSha256: arbBrief.requestSha256 || params.expectedRequestSha256,
     },
     lock: params.lock,
+    baseLock: params.baseLock ?? params.lock,
     capabilities: params.capabilities,
     client: params.client,
     clientRequestId: params.clientRequestId,
@@ -1756,7 +1805,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   const replayed = replayJournalIfPresent(journalPath);
   if (replayed?.keyStage) {
-    assertReplayedKeyStageValid(replayed.keyStage, { ...params, routing: replayed.routing });
+    assertReplayedKeyStageValid(replayed.keyStage, { ...params, baseLock: params.baseLock ?? params.lock, routing: replayed.routing, checkers: replayed.checkers });
     return buildKeyStageResult(
       replayed.keyStage.decision,
       replayed.keyStage.baseSha,
@@ -1779,13 +1828,14 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
   const phase4aCidA = `fullsend:${params.runId}:key:key_writer_a:${params.baseSha}${cidSuffix}`;
   const phase4aCidB = `fullsend:${params.runId}:key:key_writer_b:${params.baseSha}${cidSuffix}`;
-  const reserved4a = isDynamicLock(params.lock)
+  const baseLock = params.baseLock ?? params.lock;
+  const reserved4a = isDynamicLock(baseLock)
     ? await reserveParallelDispatches({
         runId: params.runId,
         stage: "key",
         journalPath,
         client: params.client,
-        baseLock: params.lock,
+        baseLock,
         entries: [
           { slot: "key_writer_a", clientRequestId: phase4aCidA },
           { slot: "key_writer_b", clientRequestId: phase4aCidB },
@@ -1947,6 +1997,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         requestSha256: arbBrief.requestSha256,
       },
       lock: params.lock,
+      baseLock: params.baseLock ?? params.lock,
       capabilities: params.capabilities,
       client: params.client,
       clientRequestId: arbClientRequestId,
@@ -2233,13 +2284,13 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   if (lockedGradeMode === "oracle-grade") {
     const phase4bCidA = `fullsend:${params.runId}:key:oracle:key_writer_a:${params.baseSha}${cidSuffix}`;
     const phase4bCidB = `fullsend:${params.runId}:key:oracle:key_writer_b:${params.baseSha}${cidSuffix}`;
-    const reserved4b = isDynamicLock(params.lock)
+    const reserved4b = isDynamicLock(baseLock)
       ? await reserveParallelDispatches({
           runId: params.runId,
           stage: "key",
           journalPath,
           client: params.client,
-          baseLock: params.lock,
+          baseLock,
           entries: [
             { slot: "key_writer_a", clientRequestId: phase4bCidA },
             { slot: "key_writer_b", clientRequestId: phase4bCidB },

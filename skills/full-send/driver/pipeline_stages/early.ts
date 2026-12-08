@@ -216,7 +216,7 @@ export const earlyStages: PipelineStage = {
     if (!replay.state.completedStages.includes("key")) {
       const keyStopped = await inStage("key", async (): Promise<ReplayedRunState | undefined> => {
       await checkpoint("before_stage:key");
-      const { client, preflight } = await ensureMcp("key");
+      const { client, preflight, baseLock } = await ensureMcp("key");
       // S2: Advance attempt for key re-decision resumptions (owner clarifications AND oracle protocol failures);
       // transient stops (stalled_on_approval, wait_timeout, token_expired) reattach to attempt N without duplicating checkers.
       const keyReDecisionResumptions = replay.state.stopResumptions.filter(
@@ -241,10 +241,15 @@ export const earlyStages: PipelineStage = {
           keyWriterA: skipped("key_writer_a"), keyWriterB: skipped("key_writer_b"), skipReason: REFACTOR_KEY_SKIP_REASON,
         });
       }
-      // A harness checker kept for resume (wait timeout, approval stall) whose remote thread is still live.
+      // A harness checker kept for resume (wait timeout, approval stall, or lost launch reply) whose remote thread may still be live.
       const keptHarnessCheckers = (): string[] =>
         Object.values(replayJournal(runPaths.journalPath).state.checkers)
-          .filter((c) => c.clientRequestId.includes(":key:harness:") && c.status === "started" && !c.cleanedUp)
+          .filter(
+            (c) =>
+              c.clientRequestId.includes(":key:harness:") &&
+              (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
+              !c.cleanedUp,
+          )
           .map((c) => c.clientRequestId);
       const withKeptHarness = <T extends object>(extra: T): T & { pendingHarnessCheckers?: string[] } => {
         const kept = keptHarnessCheckers();
@@ -266,6 +271,7 @@ export const earlyStages: PipelineStage = {
             baseSha: replay.state.baseSha!,
             expectedRequestSha256: replay.state.requestSha256!,
             lock: preflight.lock!,
+            baseLock: baseLock ?? preflight.lock!,
             capabilities: preflight.capabilities!,
             client,
             state: replayJournal(runPaths.journalPath).state,
@@ -289,6 +295,7 @@ export const earlyStages: PipelineStage = {
         baseSha: replay.state.baseSha!,
         expectedRequestSha256: replay.state.requestSha256!,
         lock: preflight.lock!,
+        baseLock: baseLock ?? preflight.lock!,
         capabilities: preflight.capabilities!,
         client,
         waitPollTimeoutMs: opts.waitPollTimeoutMs,
@@ -368,13 +375,15 @@ export const earlyStages: PipelineStage = {
       );
     }
     {
-      const { preflight } = await inStage("key", () => ensureMcp("key"));
+      const { preflight, baseLock } = await inStage("key", () => ensureMcp("key"));
       try {
         assertReplayedKeyStageValid(replay.state.keyStage, {
           baseSha: replay.state.baseSha!,
           expectedRequestSha256: replay.state.requestSha256!,
           lock: preflight.lock!,
+          baseLock: baseLock ?? preflight.lock!,
           routing: replay.state.routing,
+          checkers: replay.state.checkers,
         });
       } catch (invErr) {
         throw new PipelineInvariantError(invErr instanceof Error ? invErr.message : String(invErr));

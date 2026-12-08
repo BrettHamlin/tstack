@@ -56,7 +56,13 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     const init = s.initRun({ requestBytes: Buffer.from("Return 42 from app.ts answer export.\n", "utf8") });
     const journalPath = init.runPaths.journalPath;
     const isHarnessCid = (cid: string) => cid.includes(":key:harness:");
-    const harnessLaunches = () => s.fake.launchedThreads.filter((t) => t.title.includes("-harness-")).length;
+    const harnessLaunchRpcs = () =>
+      s.fake.calls.filter(
+        (c) =>
+          c.toolName === "t3_thread_launch" &&
+          (String(c.args.clientRequestId ?? "").includes(":key:harness:") ||
+            String(c.args.title ?? "").includes("-harness-")),
+      ).length;
 
     const stopped = await s.run({ differentialHarness: true });
     expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
@@ -76,7 +82,7 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     expect(entries.find((e) => e.type === "harness_decided")!.seq).toBeLessThan(stopSeq);
     const harnessCheckers = Object.values(stopped.checkers).filter((c) => isHarnessCid(c.clientRequestId));
     expect(harnessCheckers.map((c) => c.status).sort()).toEqual(["completed", "completed"]);
-    const launchedBeforeResume = harnessLaunches();
+    const launchedBeforeResume = harnessLaunchRpcs();
     expect(launchedBeforeResume).toBe(2);
 
     // Resume: harness_decided now precedes the new key_stage_decided, and no harness checker is launched again.
@@ -98,7 +104,7 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     const lastKeyDecided = after.filter((e) => e.type === "key_stage_decided").at(-1)!;
     expect(lastHarnessDecided).toHaveLength(1);
     expect(lastHarnessDecided[0]!.seq).toBeLessThan(lastKeyDecided.seq);
-    expect(harnessLaunches()).toBe(launchedBeforeResume);
+    expect(harnessLaunchRpcs()).toBe(launchedBeforeResume);
   });
 
   // Thrown key error while harness checker is also stalled on approval: pendingHarnessCheckers must be
@@ -131,5 +137,66 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     const report = buildRunReportFromState(replayed);
     expect(report.stop?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
     expect(formatRunReportMarkdown(report)).toContain(`- **Pending Harness Checkers:** \`${expectedHarnessCid}\``);
+  });
+
+  // Lost harness launch reply (prepared + launchDispatched: true) while key lane stalls on approval:
+  // stop report must include the pending harness checker, and resuming with harness disabled must clean it up.
+  await withPipelineScenario(tmpDir, "harness-parallel-lost-reply-stop", {}, async (s) => {
+    let stallKeyWriterA = true;
+    s.fake.setOutputHandler((args) => {
+      const msg = String(args.message ?? "");
+      if (msg.includes("## Differential harness (hidden from the builder)")) return harnessOut;
+      return noContractKeyOut();
+    });
+    s.fake.injectFault("t3_thread_launch", {
+      kind: "drop_after_launch",
+      status: 502,
+      message: "dropped harness launch reply",
+      remaining: 1,
+      match: (args) => String(args.clientRequestId ?? "").includes(":key:harness:write:"),
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "stalled_on_approval",
+      pendingRequestCount: 1,
+      remaining: 10,
+      match: (_args, thread) =>
+        Boolean(stallKeyWriterA && thread?.clientRequestId?.includes(":key:key_writer_a:")),
+    });
+    const init = s.initRun({ requestBytes: Buffer.from("Lost harness launch reply during key approval stall.\n", "utf8") });
+    const stopped = await s.run({ differentialHarness: true });
+    const expectedHarnessCid = `fullsend:${init.runId}:key:harness:write:${s.baseSha}`;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.runStopped?.stage).toBe("key");
+    expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+    expect(stopped.checkers[expectedHarnessCid]?.status).toBe("prepared");
+    expect(stopped.checkers[expectedHarnessCid]?.launchDispatched).toBe(true);
+    expect(stopped.checkers[expectedHarnessCid]?.cleanedUp).toBe(false);
+    expect(stopped.runStopped?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
+    const replayed = replayJournal(init.runPaths.journalPath).state;
+    expect(replayed.runStopped?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
+    const report = buildRunReportFromState(replayed);
+    expect(report.stop?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
+    expect(formatRunReportMarkdown(report)).toContain(`- **Pending Harness Checkers:** \`${expectedHarnessCid}\``);
+
+    // Resume with harness disabled: the pending prepared+launchDispatched harness checker must be cleaned up.
+    const stopSeq = stopped.runStopped!.stoppedSeq;
+    appendJournalEvent(init.runPaths.journalPath, {
+      runId: init.runId,
+      type: "stop_resumed",
+      stage: "key",
+      transitionId: `${init.runId}:stop-resumed:${stopSeq}`,
+      payload: { stopSeq, stopReason: "stalled_on_approval" },
+    });
+    stallKeyWriterA = false;
+    const keyThreadA = s.fake.launchedThreads.find((t) => t.clientRequestId?.includes(":key:key_writer_a:"));
+    if (keyThreadA) s.fake.setThreadState(keyThreadA.threadId, { status: "completed", pendingRequestCount: 0 });
+    await expect(
+      s.run({ differentialHarness: false, onCheckpoint: (cp) => { if (cp === "after_stage:key") throw new Error("halt after key"); } }),
+    ).rejects.toThrow("halt after key");
+    const afterDisabled = replayJournal(init.runPaths.journalPath).state;
+    expect(afterDisabled.checkers[expectedHarnessCid]?.cleanedUp).toBe(true);
+    const harnessProjectId = afterDisabled.checkers[expectedHarnessCid]?.projectId;
+    expect(harnessProjectId).toBeDefined();
+    expect(s.fake.deletedProjectIds).toContain(harnessProjectId!);
   });
 }, 60_000);

@@ -11,7 +11,9 @@ import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import {
   appendJournalEvent,
   effectiveAssignment,
+  effectiveLockForState,
   effectiveThread,
+  PipelineInvariantError,
   JOURNAL_SCHEMA_VERSION,
   parseJournalFile,
   replayJournal,
@@ -33,7 +35,8 @@ import {
   validateAndReassignSlots,
   verifyWriteAttempt,
 } from "./routing.ts";
-import { McpClient, type OrchestratorCapabilities } from "./t3.ts";
+import { assertReplayedKeyStageValid } from "./stages.ts";
+import { McpClient, type OrchestratorCapabilities, ThreadStalledError } from "./t3.ts";
 
 const GATE_PATH = fileURLToPath(new URL("../scripts/gate", import.meta.url));
 
@@ -591,9 +594,15 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
       const resumeClient = new McpClient({ mcpUrl: fakeResume.mcpUrl, token: fakeResume.token });
       await resumeClient.initialize();
       try {
+        const launchRpcsFor = (cidPrefix: string) =>
+          fakeResume.calls.filter(
+            (c) => c.toolName === "t3_thread_launch" && String(c.args.clientRequestId ?? "").startsWith(cidPrefix),
+          );
+
         // Epoch 2 is stale (current epoch is 3): launch fence forces retry under :e3, which then stalls on approval.
-        await expect(
-          runChecker({
+        let stallErr: unknown;
+        try {
+          await runChecker({
             runId,
             runDir: runPaths.runDir,
             requestPath: runPaths.requestPath,
@@ -609,36 +618,19 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
             clientRequestId: keyBaseCid,
             expectedEpoch: 2,
             skipPreDispatchValidation: true,
-          }),
-        ).rejects.toThrow(/approval/iu);
+          });
+        } catch (err) {
+          stallErr = err;
+        }
+        expect(stallErr).toBeInstanceOf(ThreadStalledError);
+        expect((stallErr as ThreadStalledError).stopReason).toBe("stalled_on_approval");
         expect(fakeResume.launchedThreads).toHaveLength(1);
         expect(fakeResume.launchedThreads[0]!.clientRequestId).toBe(`${keyBaseCid}:e3`);
+        expect(launchRpcsFor(keyBaseCid)).toHaveLength(1);
 
-        // Normal resume at current epoch 3 with unsuffixed baseCid must find and reattach to :e3 (no redispatch).
-        fakeResume.setThreadState(fakeResume.launchedThreads[0]!.threadId, { status: "completed", pendingRequestCount: 0 });
-        const resumed = await runChecker({
-          runId,
-          runDir: runPaths.runDir,
-          requestPath: runPaths.requestPath,
-          journalPath: runPaths.journalPath,
-          repoRoot: repoDir,
-          role: "key_writer_a",
-          commitSha: baseSha,
-          baseSha,
-          brief: keyBrief,
-          lock: v2Lock,
-          capabilities: makeOpaqueCapabilities(),
-          client: resumeClient,
-          clientRequestId: keyBaseCid,
-          expectedEpoch: 3,
-          skipPreDispatchValidation: true,
-        });
-        expect(resumed.reattached).toBe(true);
-        expect(resumed.clientRequestId).toBe(`${keyBaseCid}:e3`);
-        expect(resumed.model).toBe(v2Lock.roles.key_writer_a.model);
-        expect(fakeResume.launchedThreads).toHaveLength(1);
-
-        // Harness reassigns key_writer_a at epoch 4 -> completed key_writer_a receipt must remain valid on resume.
+        // Reassign key_writer_a at epoch 4 BEFORE the stalled :e3 checker completes and cleans up:
+        // reattaching, completing, and cleaning up must keep the original epoch-0 model (not rewrite it to deepseek-r2),
+        // even when called with the effective lock + immutable baseLock.
         appendJournalEvent(runPaths.journalPath, {
           runId,
           type: "assignment_epoch",
@@ -660,6 +652,38 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
             },
           },
         });
+        const effLockEpoch4 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+
+        // Normal resume at epoch 4 with unsuffixed baseCid must reattach to :e3 (still 1 launch RPC total),
+        // complete & clean up with the original model, and NOT rewrite the replayed receipt to deepseek-r2.
+        fakeResume.setThreadState(fakeResume.launchedThreads[0]!.threadId, { status: "completed", pendingRequestCount: 0 });
+        const resumed = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch4,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: keyBaseCid,
+          expectedEpoch: 4,
+          skipPreDispatchValidation: true,
+        });
+        expect(resumed.reattached).toBe(true);
+        expect(resumed.clientRequestId).toBe(`${keyBaseCid}:e3`);
+        expect(resumed.model).toBe(v2Lock.roles.key_writer_a.model);
+        expect(launchRpcsFor(keyBaseCid)).toHaveLength(1);
+        const afterCleanup = replayJournal(runPaths.journalPath).state.checkers[`${keyBaseCid}:e3`];
+        expect(afterCleanup?.cleanedUp).toBe(true);
+        expect(afterCleanup?.modelSelection?.model).toBe(v2Lock.roles.key_writer_a.model);
+
+        // Next resume after cleanup must still return the original epoch-0 model with zero extra launch RPCs.
         const cachedAfterReassign = await runChecker({
           runId,
           runDir: runPaths.runDir,
@@ -670,7 +694,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           commitSha: baseSha,
           baseSha,
           brief: keyBrief,
-          lock: v2Lock,
+          lock: effLockEpoch4,
+          baseLock: v2Lock,
           capabilities: makeOpaqueCapabilities(),
           client: resumeClient,
           clientRequestId: keyBaseCid,
@@ -680,7 +705,91 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(cachedAfterReassign.reattached).toBe(true);
         expect(cachedAfterReassign.clientRequestId).toBe(`${keyBaseCid}:e3`);
         expect(cachedAfterReassign.model).toBe(v2Lock.roles.key_writer_a.model);
-        expect(fakeResume.launchedThreads).toHaveLength(1);
+        expect(launchRpcsFor(keyBaseCid)).toHaveLength(1);
+
+        // Finding 3: an undispatched prepared :e1 record (launchDispatched: false, old model) must not strand
+        // normal resume at epoch 4 when validation accepts the current assignment without reassigning.
+        const stalePrepCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:stale-prep`;
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_prepared",
+          stage: "checker",
+          transitionId: `${stalePrepCid}:e1:prepared`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: `${stalePrepCid}:e1`,
+            modelSelection: {
+              provider: v2Lock.roles.key_writer_a.provider,
+              model: v2Lock.roles.key_writer_a.model,
+            },
+            provider: v2Lock.roles.key_writer_a.provider,
+            model: v2Lock.roles.key_writer_a.model,
+            launchDispatched: false,
+          },
+        });
+        const stalePrepRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch4,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: stalePrepCid,
+        });
+        expect(stalePrepRes.clientRequestId).toBe(`${stalePrepCid}:e4`);
+        expect(stalePrepRes.model).toBe("deepseek-r2");
+
+        // Finding 4: rate-limit backoff at a nonzero epoch (4) must preserve the exact clientRequestId
+        // across same-route retries instead of switching to :e4 and duplicating the remote thread.
+        const rlCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:rl-backoff`;
+        fakeResume.injectFault("t3_thread_launch", {
+          kind: "drop_after_launch",
+          status: 429,
+          message: "429 rate limited after launch accepted",
+          remaining: 1,
+          match: (args) => String(args.clientRequestId ?? "").startsWith(rlCid),
+        });
+        const rlRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch4,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: rlCid,
+          expectedEpoch: 4,
+          skipPreDispatchValidation: true,
+          rateLimitBackoffMs: 1,
+        });
+        expect(rlRes.clientRequestId).toBe(rlCid);
+        const rlLaunchCalls = launchRpcsFor(rlCid);
+        expect(rlLaunchCalls).toHaveLength(2);
+        expect(rlLaunchCalls.map((c) => c.args.clientRequestId)).toEqual([rlCid, rlCid]);
+        expect(fakeResume.launchedThreads.filter((t) => t.clientRequestId?.startsWith(rlCid))).toHaveLength(1);
+        const rlRec = replayJournal(runPaths.journalPath).state.checkers[rlCid];
+        expect(rlRec?.cleanedUp).toBe(true);
+        expect(rlRec?.projectId).toBeDefined();
+        expect(fakeResume.projects.has(rlRec!.projectId!)).toBe(false);
+        expect(fakeResume.deletedProjectIds).toContain(rlRec!.projectId!);
       } finally {
         await resumeClient.close();
         fakeResume.stop();
@@ -927,6 +1036,44 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
     }
     appendJournalEvent(runPaths.journalPath, {
       runId,
+      type: "checker_completed",
+      stage: "checker",
+      transitionId: `fullsend:${runId}:key:key_writer_a:${baseSha}:completed`,
+      payload: {
+        role: "key_writer_a",
+        briefId: "b1",
+        briefSha256: "a".repeat(64),
+        requestSha256,
+        baseSha,
+        commitSha: baseSha,
+        clientRequestId: `fullsend:${runId}:key:key_writer_a:${baseSha}`,
+        modelSelection: { provider: "openrouter", model: "retired-model-v0" },
+        provider: "openrouter",
+        model: "retired-model-v0",
+        output: { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" },
+      },
+    });
+    appendJournalEvent(runPaths.journalPath, {
+      runId,
+      type: "checker_completed",
+      stage: "checker",
+      transitionId: `fullsend:${runId}:key:key_writer_b:${baseSha}:completed`,
+      payload: {
+        role: "key_writer_b",
+        briefId: "b2",
+        briefSha256: "b".repeat(64),
+        requestSha256,
+        baseSha,
+        commitSha: baseSha,
+        clientRequestId: `fullsend:${runId}:key:key_writer_b:${baseSha}`,
+        modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        output: { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" },
+      },
+    });
+    appendJournalEvent(runPaths.journalPath, {
+      runId,
       type: "key_stage_decided",
       stage: "key",
       transitionId: `${runId}:key:decided`,
@@ -961,6 +1108,72 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         skipReason: "no contract",
       },
     });
+
+    // Finding 8: assertReplayedKeyStageValid must validate each dynamic writer against its own accepted checker attempt
+    // (an assignment from another epoch or harness reassignment must not satisfy a writer that ran on epoch 0).
+    {
+      const seeded = replayJournal(runPaths.journalPath).state;
+      const fakeEpochRouting = {
+        currentEpoch: 1,
+        reservations: {},
+        attempts: {},
+        acceptedHistory: {},
+        effectiveThreads: {},
+        epochs: [
+          {
+            epoch: 1,
+            snapshotId: "snap-other-epoch",
+            recordedSeq: 100,
+            recordedAt: new Date().toISOString(),
+            mode: "resolve_remaining" as const,
+            assignments: {
+              key_writer_a: {
+                ...v2Lock.roles.key_writer_a,
+                provider: "openrouter",
+                model: "deepseek-r2",
+                canonicalModel: "deepseek/deepseek-r2",
+                family: "cat-zeta",
+                resolvedRoute: "route-kwa-other",
+              },
+            },
+          },
+        ],
+      };
+      // Valid epoch-0 key_stage_decided still passes even when lock is reassigned to epoch 1 (Finding 1).
+      const effLockAfterKwaReassign = effectiveLockForState(v2Lock, { ...seeded, routing: fakeEpochRouting });
+      expect(() =>
+        assertReplayedKeyStageValid(seeded.keyStage!, {
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: fakeEpochRouting,
+          checkers: seeded.checkers,
+        }),
+      ).not.toThrow();
+      // Forged key_stage_decided claiming key_writer_a ran on epoch 1's deepseek-r2 must be rejected (Finding 8).
+      expect(() =>
+        assertReplayedKeyStageValid(
+          {
+            ...seeded.keyStage!,
+            keyWriterA: {
+              ...seeded.keyStage!.keyWriterA,
+              family: "cat-zeta",
+              provider: "openrouter",
+              model: "deepseek-r2",
+            },
+          },
+          {
+            baseSha,
+            expectedRequestSha256: requestSha256,
+            lock: effLockAfterKwaReassign,
+            baseLock: v2Lock,
+            routing: fakeEpochRouting,
+            checkers: seeded.checkers,
+          },
+        ),
+      ).toThrow(PipelineInvariantError);
+    }
 
     const validatedSlotsCalls: string[][] = [];
     const fake = startFakeT3Server({

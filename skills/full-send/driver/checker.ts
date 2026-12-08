@@ -333,6 +333,8 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly baseSha?: string;
   readonly brief: CheckerBriefRef;
   readonly lock: LockFile;
+  /** Immutable epoch-0 base lock when `lock` is an already-reassigned effective lock. */
+  readonly baseLock?: LockFile;
   readonly capabilities: OrchestratorCapabilities;
   readonly client: McpToolCaller;
   readonly clientRequestId?: string;
@@ -2416,7 +2418,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 ): Promise<RunCheckerResult<R, Out>> {
   const effectiveSlot: SlotName = params.slot ?? (params.role === "arbiter" ? "review_arbiter" : params.role);
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
-  if (!isDynamicLock(params.lock)) {
+  const baseLock = params.baseLock ?? params.lock;
+  if (!isDynamicLock(baseLock)) {
     return runCheckerOnce(params);
   }
   const initialReplayed = replayJournalIfPresent(journalPath);
@@ -2428,43 +2431,68 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     ? hasCompletedOrLaunchedBaseCid(initialReplayed.checkers, baseCid)
     : false;
   let attempt = 0;
+  let lastAttemptCid: string | undefined;
   return executeWithSlotFailover({
     runId: params.runId,
     stage: "checker",
     journalPath,
     client: params.client,
-    baseLock: params.lock,
+    baseLock,
     slot: effectiveSlot,
     clientRequestId: baseCid,
     skipInitialValidation: params.skipPreDispatchValidation === true,
     rateLimitBackoffMs: params.rateLimitBackoffMs,
     sleep: params.sleep ? (ms) => params.sleep!(ms, params.signal) : undefined,
-    run: async ({ lock: effectiveLock, role: effectiveRole, epoch, reassigned }) => {
+    run: async ({ lock: effectiveLock, role: effectiveRole, epoch, reassigned, rateLimitRetry }) => {
       attempt += 1;
+      const effectiveModel = toModelSelection(effectiveRole);
+      const isStalePrepared = (rec: CheckerRunRecord | undefined): boolean =>
+        rec?.status === "prepared" &&
+        !rec.threadId &&
+        rec.launchDispatched !== true &&
+        epoch > 0 &&
+        (!rec.modelSelection || !modelSelectionsEqual(rec.modelSelection, effectiveModel));
       let attemptCid: string | undefined;
       if (attempt === 1) {
-        if (resumedEpoch && (!reassigned || resumedEpoch.isCompletedOrLaunched)) {
+        const resumedEpochIsStale =
+          resumedEpoch !== undefined &&
+          !resumedEpoch.isCompletedOrLaunched &&
+          (isStalePrepared(initialReplayed?.checkers[resumedEpoch.cid]) ||
+            (initialReplayed
+              ? Object.entries(initialReplayed.checkers).some(
+                  ([cid, rec]) =>
+                    (cid === resumedEpoch.cid ||
+                      cid.startsWith(`${resumedEpoch.cid}:resumed-`) ||
+                      cid === `${resumedEpoch.cid}:cap-retry-2`) &&
+                    rec.status !== "failed" &&
+                    isStalePrepared(rec),
+                )
+              : false));
+        if (resumedEpoch && (resumedEpoch.isCompletedOrLaunched || (!reassigned && !resumedEpochIsStale))) {
           attemptCid = resumedEpoch.cid;
         } else if (!resumedEpoch && baseHasCompletedOrLaunched) {
           attemptCid = params.clientRequestId;
-        } else if (reassigned && epoch > initialEpoch) {
+        } else if (
+          (reassigned && epoch > initialEpoch) ||
+          (resumedEpoch !== undefined && !resumedEpoch.isCompletedOrLaunched && epoch > 0)
+        ) {
           attemptCid = `${baseCid}:e${epoch}`;
         } else {
-          const existingBase = initialReplayed?.checkers[baseCid];
-          const baseIsStalePrepared =
-            existingBase?.status === "prepared" &&
-            !existingBase.threadId &&
-            existingBase.launchDispatched !== true &&
-            epoch > 0 &&
-            (!existingBase.modelSelection || !modelSelectionsEqual(existingBase.modelSelection, toModelSelection(effectiveRole)));
+          const baseIsStalePrepared = isStalePrepared(initialReplayed?.checkers[baseCid]);
           attemptCid = baseIsStalePrepared ? `${baseCid}:e${epoch}` : params.clientRequestId;
         }
       } else {
-        attemptCid = epoch > 0 ? `${baseCid}:e${epoch}` : params.clientRequestId;
+        attemptCid = rateLimitRetry
+          ? lastAttemptCid
+          : epoch > 0
+            ? `${baseCid}:e${epoch}`
+            : params.clientRequestId;
       }
+      lastAttemptCid = attemptCid;
       return runCheckerOnce({
         ...params,
         lock: effectiveLock,
+        baseLock,
         clientRequestId: attemptCid,
         expectedEpoch: reassigned ? epoch : params.expectedEpoch,
       });
@@ -2548,7 +2576,8 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   }
 
   const replayedState = replayJournalIfPresent(journalPath);
-  const validSlotConfigs = collectValidSlotConfigsForLock(lock, effectiveSlot, replayedState, roleConfig);
+  const baseLock = params.baseLock ?? lock;
+  const validSlotConfigs = collectValidSlotConfigsForLock(baseLock, effectiveSlot, replayedState, roleConfig);
   const allowedHistoricalModelSelections = validSlotConfigs.map(toModelSelection);
   // Match ONLY checker_runaway / checker_no_output resumptions belonging to THIS specific checker (baseClientRequestId).
   const matchingCycleResumptions =
@@ -2572,6 +2601,8 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
       allowedHistoricalModelSelections,
     );
     const recordedModelSelection = existing.modelSelection ?? pinnedModelSelection;
+    const recordedRoleConfig =
+      validSlotConfigs.find((cfg) => modelSelectionsEqual(toModelSelection(cfg), recordedModelSelection)) ?? roleConfig;
     if (existing.transcriptScanOk === false) {
       throw makeForbiddenErrorFromRecord(existing);
     }
@@ -2602,7 +2633,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             modelSelection: recordedModelSelection,
             shouldJournal: true,
             requireQuiescence: true,
-            timeoutMs: params.timeoutMs ?? roleConfig.timeoutMs,
+            timeoutMs: params.timeoutMs ?? recordedRoleConfig.timeoutMs,
             pollCapMs: params.waitPollTimeoutMs,
             now: params.now,
             sleep: params.sleep,
@@ -2747,6 +2778,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
       (existingAllowsHistoricalModel && existing?.modelSelection
         ? validSlotConfigs.find((cfg) => modelSelectionsEqual(toModelSelection(cfg), existing.modelSelection!))
         : undefined) ?? roleConfig;
+    const attemptResolvedRoute = "resolvedRoute" in attemptRoleConfig ? attemptRoleConfig.resolvedRoute : undefined;
 
     let checkoutDir: string | undefined = existing?.checkoutDir;
     let projectId: string | undefined = existing?.projectId;
@@ -2795,9 +2827,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         ...(checkoutDir ? { checkoutDir } : {}),
         ...(threadId ? { threadId } : {}),
         ...(threadRunId ? { threadRunId } : {}),
-        modelSelection: pinnedModelSelection,
-        provider: pinnedModelSelection.provider,
-        model: pinnedModelSelection.model,
+        modelSelection: attemptModelSelection,
+        provider: attemptModelSelection.provider,
+        model: attemptModelSelection.model,
         attempt: attemptNumber,
         capKind: capErr.capKind,
         elapsedMs: capErr.elapsedMs,
@@ -2910,7 +2942,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             checkoutDir,
             threadId,
             threadRunId,
-            modelSelection: pinnedModelSelection,
+            modelSelection: attemptModelSelection,
             shouldJournal: true,
             requireQuiescence: false,
             rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
@@ -2957,9 +2989,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           commitSha,
           clientRequestId,
           checkoutDir,
-          modelSelection: pinnedModelSelection,
-          provider: pinnedModelSelection.provider,
-          model: pinnedModelSelection.model,
+          modelSelection: attemptModelSelection,
+          provider: attemptModelSelection.provider,
+          model: attemptModelSelection.model,
         });
         preparedJournaled = true;
       }
@@ -2995,16 +3027,16 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           clientRequestId,
           projectId,
           checkoutDir,
-          modelSelection: pinnedModelSelection,
-          provider: pinnedModelSelection.provider,
-          model: pinnedModelSelection.model,
+          modelSelection: attemptModelSelection,
+          provider: attemptModelSelection.provider,
+          model: attemptModelSelection.model,
           launchDispatched: false,
         });
         preparedJournaled = true;
         retainForResume = false;
       }
 
-      const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
+      const totalTimeoutMs = params.timeoutMs ?? attemptRoleConfig.timeoutMs;
       const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
       const noProgressTimeoutMs = params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs;
       const wallTimeoutMs = params.wallTimeoutMs ?? lock.checkerCaps.wallTimeoutMs;
@@ -3081,9 +3113,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 clientRequestId,
                 projectId,
                 checkoutDir,
-                modelSelection: pinnedModelSelection,
-                provider: pinnedModelSelection.provider,
-                model: pinnedModelSelection.model,
+                modelSelection: attemptModelSelection,
+                provider: attemptModelSelection.provider,
+                model: attemptModelSelection.model,
                 waitStartedAtMs: dispatchStartMs,
                 lastProgressAtMs: dispatchProgressMs,
                 launchDispatched: true,
@@ -3110,8 +3142,8 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               {
                 projectId,
                 title: expectedLaunchTitle,
-                modelSelection: pinnedModelSelection,
-                ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+                modelSelection: attemptModelSelection,
+                ...(attemptResolvedRoute !== undefined ? { resolvedRoute: attemptResolvedRoute } : {}),
                 ...(useReadOnlyAccess ? { effectiveAccess: "read_only" as const } : {}),
                 runtimeMode: params.runtimeMode ?? "full-access",
                 workspaceStrategy: { type: "root" },
@@ -3155,9 +3187,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             checkoutDir,
             threadId,
             ...(threadRunId ? { threadRunId } : {}),
-            modelSelection: pinnedModelSelection,
-            provider: pinnedModelSelection.provider,
-            model: pinnedModelSelection.model,
+            modelSelection: attemptModelSelection,
+            provider: attemptModelSelection.provider,
+            model: attemptModelSelection.model,
             waitStartedAtMs: startedWaitMs,
             lastProgressAtMs: startedProgressMs,
           });
@@ -3173,8 +3205,8 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         let softCapRequested = persistedForTiming?.softCapRequested === true;
         const softCapEnabled = params.softCap !== false;
         const softNoProgressMs =
-          noProgressTimeoutMs !== undefined ? softCapMs(noProgressTimeoutMs, roleConfig) : undefined;
-        const softWallMs = wallTimeoutMs !== undefined ? softCapMs(wallTimeoutMs, roleConfig) : undefined;
+          noProgressTimeoutMs !== undefined ? softCapMs(noProgressTimeoutMs, attemptRoleConfig) : undefined;
+        const softWallMs = wallTimeoutMs !== undefined ? softCapMs(wallTimeoutMs, attemptRoleConfig) : undefined;
 
         const wallGuard = createWallBudgetGuard({
           threadId,
@@ -3350,9 +3382,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               ...(checkoutDir ? { checkoutDir } : {}),
               threadId,
               ...(targetRunId ? { threadRunId: targetRunId } : {}),
-              modelSelection: pinnedModelSelection,
-              provider: pinnedModelSelection.provider,
-              model: pinnedModelSelection.model,
+              modelSelection: attemptModelSelection,
+              provider: attemptModelSelection.provider,
+              model: attemptModelSelection.model,
               attempt: attemptNumber,
               softCapRequested: true,
               softCapKind: softErr.capKind,
@@ -3375,7 +3407,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                   mode: "steer",
                   clientRequestId: softCid,
                   message: CHECKER_SOFT_CAP_PROMPT,
-                  ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+                  ...(attemptResolvedRoute !== undefined ? { resolvedRoute: attemptResolvedRoute } : {}),
                 }),
               ),
             );
@@ -3471,9 +3503,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                     ...(checkoutDir ? { checkoutDir } : {}),
                     threadId,
                     ...(targetRunId ? { threadRunId: targetRunId } : {}),
-                    modelSelection: pinnedModelSelection,
-                    provider: pinnedModelSelection.provider,
-                    model: pinnedModelSelection.model,
+                    modelSelection: attemptModelSelection,
+                    provider: attemptModelSelection.provider,
+                    model: attemptModelSelection.model,
                     waitStartedAtMs: effectiveWaitStartMs,
                     lastProgressAtMs: observedAtMs,
                     lastItemCount: itemCount,
@@ -3661,9 +3693,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 repairDispatched: true,
                 baselinePending: true,
                 lastProgressAtMs: dispatchProgressMs,
-                modelSelection: pinnedModelSelection,
-                provider: pinnedModelSelection.provider,
-                model: pinnedModelSelection.model,
+                modelSelection: attemptModelSelection,
+                provider: attemptModelSelection.provider,
+                model: attemptModelSelection.model,
                 attempt: attemptNumber,
                 repairMessage: msg,
               });
@@ -3710,7 +3742,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                   clientRequestId: repairCid,
                   outputSchema: effectiveOutputSchema,
                   message: msg,
-                  ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+                  ...(attemptResolvedRoute !== undefined ? { resolvedRoute: attemptResolvedRoute } : {}),
                 },
                 client.supportsBeforeForwardHook ? { onBeforeForward: persistRepairDispatched } : undefined,
               ),
@@ -3832,9 +3864,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 repairDispatched: true,
                 repairRunId: sentRunId,
                 baselinePending: true,
-                modelSelection: pinnedModelSelection,
-                provider: pinnedModelSelection.provider,
-                model: pinnedModelSelection.model,
+                modelSelection: attemptModelSelection,
+                provider: attemptModelSelection.provider,
+                model: attemptModelSelection.model,
                 attempt: attemptNumber,
                 repairMessage: msg,
                 lastProgressAtMs: progressAtMs,
@@ -3859,9 +3891,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             repairClientRequestId: repairCid,
             repairDispatched: true,
             repairRunId: sentRunId,
-            modelSelection: pinnedModelSelection,
-            provider: pinnedModelSelection.provider,
-            model: pinnedModelSelection.model,
+            modelSelection: attemptModelSelection,
+            provider: attemptModelSelection.provider,
+            model: attemptModelSelection.model,
             attempt: attemptNumber,
             repairMessage: msg,
             lastProgressAtMs: progressAtMs,
@@ -3928,9 +3960,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 ...(initialThreadRunId ? { initialThreadRunId } : {}),
                 repairClientRequestId: repairCid,
                 repairDispatched: false,
-                modelSelection: pinnedModelSelection,
-                provider: pinnedModelSelection.provider,
-                model: pinnedModelSelection.model,
+                modelSelection: attemptModelSelection,
+                provider: attemptModelSelection.provider,
+                model: attemptModelSelection.model,
                 attempt: attemptNumber,
                 error: firstErr.message,
                 ...(firstErr.rejectionError ? { rejectionError: firstErr.rejectionError } : {}),
@@ -3990,7 +4022,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               checkoutDir,
               threadId,
               threadRunId: repairRunId ?? threadRunId,
-              modelSelection: pinnedModelSelection,
+              modelSelection: attemptModelSelection,
               shouldJournal: true,
               requireQuiescence: true,
               timeoutMs: totalTimeoutMs,
@@ -4025,9 +4057,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               ...(checkoutDir ? { checkoutDir } : {}),
               threadId,
               ...(repairRunId ? { threadRunId: repairRunId, repairRunId } : threadRunId ? { threadRunId } : {}),
-              modelSelection: pinnedModelSelection,
-              provider: pinnedModelSelection.provider,
-              model: pinnedModelSelection.model,
+              modelSelection: attemptModelSelection,
+              provider: attemptModelSelection.provider,
+              model: attemptModelSelection.model,
               attempt: attemptNumber,
               repairAttempted: true,
               ...(repairMessage ? { repairMessage } : {}),
@@ -4081,7 +4113,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           checkoutDir,
           threadId,
           threadRunId: effectiveRunId,
-          modelSelection: pinnedModelSelection,
+          modelSelection: attemptModelSelection,
           shouldJournal: true,
           requireQuiescence: true,
           timeoutMs: totalTimeoutMs,
@@ -4253,9 +4285,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             ...(checkoutDir ? { checkoutDir } : {}),
             ...(threadId ? { threadId } : {}),
             ...(threadRunId ? { threadRunId } : {}),
-            modelSelection: pinnedModelSelection,
-            provider: pinnedModelSelection.provider,
-            model: pinnedModelSelection.model,
+            modelSelection: attemptModelSelection,
+            provider: attemptModelSelection.provider,
+            model: attemptModelSelection.model,
             ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
             projectPreserved: true,
             error: errorMsg,
@@ -4282,7 +4314,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               commitSha,
               projectId,
               checkoutDir,
-              modelSelection: pinnedModelSelection,
+              modelSelection: attemptModelSelection,
               shouldJournal: preparedJournaled || startedJournaled,
               ...(isCapRecovery
                 ? {
@@ -4317,7 +4349,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               commitSha,
               projectId,
               checkoutDir,
-              modelSelection: pinnedModelSelection,
+              modelSelection: attemptModelSelection,
               projectPreserved: preserveProjectOnDefer,
             });
           }

@@ -555,6 +555,7 @@ export interface HarnessKeyPhaseParams {
   readonly baseSha: string;
   readonly expectedRequestSha256: string;
   readonly lock: LockFile;
+  readonly baseLock?: LockFile;
   readonly capabilities: OrchestratorCapabilities;
   readonly client: McpToolCaller;
   readonly state: ReplayedRunState;
@@ -659,6 +660,7 @@ async function runHarnessChecker<Out>(
       requestSha256: brief.requestSha256 || p.expectedRequestSha256,
     },
     lock: p.lock,
+    baseLock: p.baseLock ?? p.lock,
     capabilities: p.capabilities,
     client: p.client,
     clientRequestId: cid,
