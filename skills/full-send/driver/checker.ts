@@ -702,6 +702,10 @@ function resolveHistoricalRoleConfig(params: {
   return validSlotConfigs.find((cfg) => matchesExisting(cfg, false)) ?? fallback;
 }
 
+function isRetiredPreparedChecker(rec: CheckerRunRecord | undefined): boolean {
+  return rec?.status === "prepared" && rec.cleanedUp === true && !rec.threadId && rec.transcriptScanOk !== false;
+}
+
 function findResumableEpochCid(
   checkers: Readonly<Record<string, CheckerRunRecord>>,
   baseCid: string,
@@ -727,8 +731,8 @@ function findResumableEpochCid(
     }
   }
   for (const epoch of epochsDesc) {
-    const recs = byEpoch.get(epoch)!;
-    if (recs.some((r) => r.status !== "failed")) {
+    const recs = byEpoch.get(epoch)!.filter((r) => r.status !== "failed" && !isRetiredPreparedChecker(r));
+    if (recs.length > 0) {
       const isCompletedOrLaunched = recs.some(
         (r) => r.status === "started" || Boolean(r.threadId) || r.launchDispatched === true,
       );
@@ -748,6 +752,9 @@ function hasCompletedOrLaunchedBaseCid(
       !cid.startsWith(`${baseCid}:resumed-`) &&
       cid !== `${baseCid}:cap-retry-2`
     ) {
+      continue;
+    }
+    if (isRetiredPreparedChecker(rec)) {
       continue;
     }
     if (
@@ -1881,8 +1888,8 @@ async function reconcileDispatchedPreparedChecker(
       scheduleTimer: options?.scheduleTimer,
     });
     if (!resolved.projectAlreadyGone && resolved.threadId) {
-      const preserveProject =
-        rec.projectPreserved === true || resolved.hasUnverifiedOtherThread || resolved.readCoverageUncertain;
+      // T3 omits archived threads from t3_thread_list, so a reattached project may still contain an archived
+      // unrelated bystander thread; always preserve the project so normal completion cleanup uses forceDelete: false.
       const nowMs = (options?.now ?? Date.now)();
       const startedWaitMs = rec.waitStartedAtMs ?? nowMs;
       const startedProgressMs = rec.lastProgressAtMs ?? startedWaitMs;
@@ -1905,7 +1912,7 @@ async function reconcileDispatchedPreparedChecker(
         ...(rec.family ? { family: rec.family } : {}),
         ...(rec.canonicalModel ? { canonicalModel: rec.canonicalModel } : {}),
         ...(rec.resolvedRoute !== undefined ? { resolvedRoute: rec.resolvedRoute } : {}),
-        ...(preserveProject ? { projectPreserved: true } : {}),
+        projectPreserved: true,
         waitStartedAtMs: startedWaitMs,
         lastProgressAtMs: startedProgressMs,
       });
@@ -2870,7 +2877,25 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           attemptCid = `${baseCid}:e${epoch}`;
         } else {
           const baseIsStalePrepared = isStalePrepared(initialReplayed?.checkers[baseCid]);
-          attemptCid = baseIsStalePrepared ? `${baseCid}:e${epoch}` : params.clientRequestId;
+          const hasRetiredPreparedForSlot =
+            initialReplayed !== undefined &&
+            Object.entries(initialReplayed.checkers).some(([cid, rec]) => {
+              if (!isRetiredPreparedChecker(rec)) return false;
+              if (cid === baseCid || cid.startsWith(`${baseCid}:resumed-`) || cid === `${baseCid}:cap-retry-2`) {
+                return true;
+              }
+              if (cid.startsWith(`${baseCid}:e`)) {
+                const m = /^(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(
+                  cid.slice(`${baseCid}:e`.length),
+                );
+                return Boolean(m && Number(m[1]) !== epoch);
+              }
+              return false;
+            });
+          attemptCid =
+            baseIsStalePrepared || (epoch > 0 && hasRetiredPreparedForSlot)
+              ? `${baseCid}:e${epoch}`
+              : params.clientRequestId;
         }
         // On resume, reconcile any uncleaned prepared attempt before switching to a replacement epoch request ID
         // (even when the epoch bump was already journaled before resume so `reassigned` is false). If the old

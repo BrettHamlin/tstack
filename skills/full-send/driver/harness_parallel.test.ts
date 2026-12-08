@@ -42,7 +42,7 @@ const harnessOut = {
 };
 
 test("the harness lane runs beside the key lane, is drained before a key-lane stop, and is not redone on resume", async () => {
-  await withPipelineScenario(tmpDir, "harness-parallel", { fakeT3: { waitDelayMs: 150 } }, async (s) => {
+  await withPipelineScenario(tmpDir, "harness-parallel", {}, async (s) => {
     let keyWritersDisagree = true;
     s.fake.setOutputHandler((args) => {
       const msg = String(args.message ?? "");
@@ -65,7 +65,81 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
             String(c.args.title ?? "").includes("-harness-")),
       ).length;
 
-    const stopped = await s.run({ differentialHarness: true });
+    // T-c5418fc7: synchronize explicitly instead of relying on a shared waitDelayMs.
+    // 1. Hold key_writer_a/b until harness:write is in t3_thread_wait so overlap is deterministic.
+    // 2. Hold harness:review on an explicit gate until key_stage_decided is journaled, assert the pipeline
+    //    has NOT stopped while the reviewer is held, then release the reviewer and assert the stop appears
+    //    only after harness_decided.
+    let resolveHarnessWriteStarted!: () => void;
+    const harnessWriteStarted = new Promise<void>((r) => {
+      resolveHarnessWriteStarted = r;
+    });
+    let resolveHarnessReviewWaiting!: () => void;
+    const harnessReviewWaiting = new Promise<void>((r) => {
+      resolveHarnessReviewWaiting = r;
+    });
+    let releaseHarnessReview!: () => void;
+    const harnessReviewGate = new Promise<void>((r) => {
+      releaseHarnessReview = r;
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "on_call",
+      remaining: 1,
+      match: (_args, thread) => Boolean(thread?.clientRequestId?.includes(":key:harness:write:")),
+      handler: () => {
+        resolveHarnessWriteStarted();
+      },
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "on_call",
+      remaining: 2,
+      match: (_args, thread) =>
+        Boolean(
+          thread?.clientRequestId?.includes(":key:key_writer_a:") ||
+            thread?.clientRequestId?.includes(":key:key_writer_b:"),
+        ),
+      handler: async () => {
+        await harnessWriteStarted;
+      },
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "on_call",
+      remaining: 1,
+      match: (_args, thread) => Boolean(thread?.clientRequestId?.includes(":key:harness:review:")),
+      handler: async () => {
+        resolveHarnessReviewWaiting();
+        await harnessReviewGate;
+      },
+    });
+
+    let runSettled = false;
+    const runPromise = s.run({ differentialHarness: true }).finally(() => {
+      runSettled = true;
+    });
+    let stopped: Awaited<typeof runPromise>;
+    try {
+      await harnessReviewWaiting;
+      const deadline = Date.now() + 10_000;
+      while (!parseJournalFile(journalPath).entries.some((e) => e.type === "key_stage_decided")) {
+        if (Date.now() > deadline) {
+          throw new Error("Timed out waiting for key_stage_decided while harness reviewer is held.");
+        }
+        await Bun.sleep(10);
+      }
+      // While the harness reviewer is held after key_stage_decided, the pipeline must NOT stop yet.
+      await Bun.sleep(50);
+      const entriesWhileHeld = parseJournalFile(journalPath).entries;
+      expect(entriesWhileHeld.some((e) => e.type === "key_stage_decided")).toBe(true);
+      expect(entriesWhileHeld.some((e) => e.type === "harness_decided")).toBe(false);
+      expect(entriesWhileHeld.some((e) => e.type === "run_stopped")).toBe(false);
+      expect(runSettled).toBe(false);
+
+      releaseHarnessReview();
+      stopped = await runPromise;
+    } finally {
+      resolveHarnessWriteStarted();
+      releaseHarnessReview();
+    }
     expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
 
     // Overlap: the harness writer started before either key writer finished.
@@ -77,10 +151,13 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     expect(firstKeyDone).toBeDefined();
     expect(harnessStart!.seq).toBeLessThan(firstKeyDone!.seq);
 
-    // Drained: the harness lane decided before the stop, and none of its checkers is left running.
+    // Drained: key_stage_decided happened first, then harness_decided after release, then run_stopped.
     const stopSeq = stopped.runStopped!.stoppedSeq;
+    const keyDecidedSeq = entries.find((e) => e.type === "key_stage_decided")!.seq;
+    const harnessDecidedSeq = entries.find((e) => e.type === "harness_decided")!.seq;
     expect(parseJournalFile(journalPath).entries.find((e) => e.seq === stopSeq)!.payload).not.toHaveProperty("pendingHarnessCheckers");
-    expect(entries.find((e) => e.type === "harness_decided")!.seq).toBeLessThan(stopSeq);
+    expect(keyDecidedSeq).toBeLessThan(harnessDecidedSeq);
+    expect(harnessDecidedSeq).toBeLessThan(stopSeq);
     const harnessCheckers = Object.values(stopped.checkers).filter((c) => isHarnessCid(c.clientRequestId));
     expect(harnessCheckers.map((c) => c.status).sort()).toEqual(["completed", "completed"]);
     const launchedBeforeResume = harnessLaunchRpcs();

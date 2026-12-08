@@ -594,10 +594,20 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
       const resumeClient = new McpClient({ mcpUrl: fakeResume.mcpUrl, token: fakeResume.token });
       await resumeClient.initialize();
       try {
-        const launchRpcsFor = (cidPrefix: string) =>
-          fakeResume.calls.filter(
-            (c) => c.toolName === "t3_thread_launch" && String(c.args.clientRequestId ?? "").startsWith(cidPrefix),
-          );
+        let launchCallCursor = 0;
+        const drainLaunchCalls = () => {
+          const all = fakeResume.calls.filter((c) => c.toolName === "t3_thread_launch");
+          const next = all.slice(launchCallCursor);
+          launchCallCursor = all.length;
+          return next;
+        };
+        const drainLaunchCids = () => drainLaunchCalls().map((c) => c.args.clientRequestId);
+        let launchedThreadCursor = 0;
+        const drainLaunchedThreadCids = () => {
+          const next = fakeResume.launchedThreads.slice(launchedThreadCursor);
+          launchedThreadCursor = fakeResume.launchedThreads.length;
+          return next.map((t) => t.clientRequestId);
+        };
 
         // Epoch 2 is stale (current epoch is 3): launch fence forces retry under :e3, which then stalls on approval.
         let stallErr: unknown;
@@ -624,9 +634,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         }
         expect(stallErr).toBeInstanceOf(ThreadStalledError);
         expect((stallErr as ThreadStalledError).stopReason).toBe("stalled_on_approval");
-        expect(fakeResume.launchedThreads).toHaveLength(1);
-        expect(fakeResume.launchedThreads[0]!.clientRequestId).toBe(`${keyBaseCid}:e3`);
-        expect(launchRpcsFor(keyBaseCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([`${keyBaseCid}:e3`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${keyBaseCid}:e3`]);
 
         // Reassign key_writer_a at epoch 4 BEFORE the stalled :e3 checker completes and cleans up:
         // reattaching, completing, and cleaning up must keep the original epoch-0 model (not rewrite it to deepseek-r2),
@@ -678,7 +687,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(resumed.reattached).toBe(true);
         expect(resumed.clientRequestId).toBe(`${keyBaseCid}:e3`);
         expect(resumed.model).toBe(v2Lock.roles.key_writer_a.model);
-        expect(launchRpcsFor(keyBaseCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([]);
+        expect(drainLaunchedThreadCids()).toEqual([]);
         const afterCleanup = replayJournal(runPaths.journalPath).state.checkers[`${keyBaseCid}:e3`];
         expect(afterCleanup?.cleanedUp).toBe(true);
         expect(afterCleanup?.modelSelection?.model).toBe(v2Lock.roles.key_writer_a.model);
@@ -705,7 +715,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(cachedAfterReassign.reattached).toBe(true);
         expect(cachedAfterReassign.clientRequestId).toBe(`${keyBaseCid}:e3`);
         expect(cachedAfterReassign.model).toBe(v2Lock.roles.key_writer_a.model);
-        expect(launchRpcsFor(keyBaseCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([]);
+        expect(drainLaunchedThreadCids()).toEqual([]);
 
         // Finding 3: an undispatched prepared :e1 record (launchDispatched: false, old model) must not strand
         // normal resume at epoch 4 when validation accepts the current assignment without reassigning.
@@ -750,6 +761,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         });
         expect(stalePrepRes.clientRequestId).toBe(`${stalePrepCid}:e4`);
         expect(stalePrepRes.model).toBe("deepseek-r2");
+        expect(drainLaunchCids()).toEqual([`${stalePrepCid}:e4`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${stalePrepCid}:e4`]);
 
         // Finding 4: rate-limit backoff at a nonzero epoch (4) must preserve the exact clientRequestId
         // across same-route retries instead of switching to :e4 and duplicating the remote thread.
@@ -781,10 +794,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           rateLimitBackoffMs: 1,
         });
         expect(rlRes.clientRequestId).toBe(rlCid);
-        const rlLaunchCalls = launchRpcsFor(rlCid);
-        expect(rlLaunchCalls).toHaveLength(2);
-        expect(rlLaunchCalls.map((c) => c.args.clientRequestId)).toEqual([rlCid, rlCid]);
-        expect(fakeResume.launchedThreads.filter((t) => t.clientRequestId?.startsWith(rlCid))).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([rlCid, rlCid]);
+        expect(drainLaunchedThreadCids()).toEqual([rlCid]);
         const rlRec = replayJournal(runPaths.journalPath).state.checkers[rlCid];
         expect(rlRec?.cleanedUp).toBe(true);
         expect(rlRec?.projectId).toBeDefined();
@@ -848,10 +859,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         });
         expect(bumpedDuringBackoff).toBe(true);
         expect(rlEpochRes.clientRequestId).toBe(rlEpochCid);
-        const rlEpochCalls = launchRpcsFor(rlEpochCid);
-        expect(rlEpochCalls).toHaveLength(2);
-        expect(rlEpochCalls.map((c) => c.args.clientRequestId)).toEqual([rlEpochCid, rlEpochCid]);
-        expect(fakeResume.launchedThreads.filter((t) => t.clientRequestId?.startsWith(rlEpochCid))).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([rlEpochCid, rlEpochCid]);
+        expect(drainLaunchedThreadCids()).toEqual([rlEpochCid]);
         const rlEpochRec = replayJournal(runPaths.journalPath).state.checkers[rlEpochCid];
         expect(rlEpochRec?.cleanedUp).toBe(true);
         expect(rlEpochRec?.projectId).toBeDefined();
@@ -937,6 +946,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         });
         expect(capRetryRes.clientRequestId).toBe(`${capEpochBaseCid}:e1:cap-retry-2`);
         expect(capRetryRes.model).toBe("deepseek-r2");
+        expect(drainLaunchCids()).toEqual([`${capEpochBaseCid}:e1:cap-retry-2`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${capEpochBaseCid}:e1:cap-retry-2`]);
         const capState = replayJournal(runPaths.journalPath).state;
         const capRetryRec = capState.checkers[`${capEpochBaseCid}:e1:cap-retry-2`];
         expect(capRetryRec?.assignmentEpoch).toBe(5);
@@ -958,11 +969,14 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           modelSelection: {
             provider: kwbEpoch5.provider,
             model: kwbEpoch5.model,
+            ...(kwbEpoch5.options && kwbEpoch5.options.length > 0 ? { options: kwbEpoch5.options } : {}),
           },
           provider: kwbEpoch5.provider,
           model: kwbEpoch5.model,
           assignmentEpoch: 5,
           family: kwbEpoch5.family,
+          ...("canonicalModel" in kwbEpoch5 && kwbEpoch5.canonicalModel ? { canonicalModel: kwbEpoch5.canonicalModel } : {}),
+          ...("resolvedRoute" in kwbEpoch5 && kwbEpoch5.resolvedRoute !== undefined ? { resolvedRoute: kwbEpoch5.resolvedRoute } : {}),
         };
         const capKeyDecision = {
           decision: "skipped_no_contract" as const,
@@ -1032,8 +1046,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
             },
           ),
         ).toThrow(PipelineInvariantError);
-        // Sol R5 Finding 4: replay must reject a completed cap retry whose recorded canonicalModel disagrees
-        // with its launch epoch's assignment.
+        // Sol R5 Finding 4 & T-86d605f6: replay must require exact match on (provider, model, canonicalModel,
+        // options, family, resolvedRoute) and reject any assignment recorded after attempt.startedSeq.
         expect(() =>
           assertReplayedKeyStageValid(capKeyDecision, {
             baseSha,
@@ -1048,6 +1062,41 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
                 canonicalModel: "forged/wrong-canonical-model",
               },
             },
+          }),
+        ).toThrow(PipelineInvariantError);
+        expect(() =>
+          assertReplayedKeyStageValid(capKeyDecision, {
+            baseSha,
+            expectedRequestSha256: keyBrief.requestSha256,
+            lock: effLockEpoch5,
+            baseLock: v2Lock,
+            routing: capState.routing,
+            checkers: {
+              ...checkersForCapReplay,
+              [`${capEpochBaseCid}:e1:cap-retry-2`]: {
+                ...capRetryRec!,
+                modelSelection: {
+                  provider: capRetryRec!.modelSelection!.provider,
+                  model: capRetryRec!.modelSelection!.model,
+                  options: [{ id: "reasoningEffort", value: "low" }],
+                },
+              },
+            },
+          }),
+        ).toThrow(PipelineInvariantError);
+        expect(() =>
+          assertReplayedKeyStageValid(capKeyDecision, {
+            baseSha,
+            expectedRequestSha256: keyBrief.requestSha256,
+            lock: effLockEpoch5,
+            baseLock: v2Lock,
+            routing: {
+              ...capState.routing!,
+              epochs: capState.routing!.epochs.map((e) =>
+                e.epoch === 5 ? { ...e, recordedSeq: capRetryRec!.startedSeq + 1 } : e,
+              ),
+            },
+            checkers: checkersForCapReplay,
           }),
         ).toThrow(PipelineInvariantError);
 
@@ -1112,10 +1161,10 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(bumpedDuringProjectCreate).toBe(true);
         expect(harnessFenceRes.clientRequestId).toBe(`${harnessFenceCid}:e6`);
         expect(harnessFenceRes.model).toBe("qwen-3-coder");
-        const harnessFenceLaunches = launchRpcsFor(harnessFenceCid);
-        expect(harnessFenceLaunches).toHaveLength(1);
-        expect(harnessFenceLaunches[0]!.args.clientRequestId).toBe(`${harnessFenceCid}:e6`);
+        const harnessFenceLaunches = drainLaunchCalls();
+        expect(harnessFenceLaunches.map((c) => c.args.clientRequestId)).toEqual([`${harnessFenceCid}:e6`]);
         expect(harnessFenceLaunches[0]!.args.resolvedRoute).toBe("route-kwa-e6");
+        expect(drainLaunchedThreadCids()).toEqual([`${harnessFenceCid}:e6`]);
         expect(supersededProjectId).toBeDefined();
         expect(fakeResume.deletedProjectIds).toContain(supersededProjectId!);
 
@@ -1153,6 +1202,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           routeOnlyErr = err;
         }
         expect(routeOnlyErr).toBeInstanceOf(ThreadStalledError);
+        expect(drainLaunchCids()).toEqual([routeOnlyCid]);
+        expect(drainLaunchedThreadCids()).toEqual([routeOnlyCid]);
         // Route-only reassignment at epoch 7: identical provider, model, family, options; only resolvedRoute changes.
         appendJournalEvent(runPaths.journalPath, {
           runId,
@@ -1201,6 +1252,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         });
         expect(routeOnlyResumed.reattached).toBe(true);
         expect(routeOnlyResumed.clientRequestId).toBe(routeOnlyCid);
+        expect(drainLaunchCids()).toEqual([]);
+        expect(drainLaunchedThreadCids()).toEqual([]);
         const acceptedRouteOnly = parseJournalFile(runPaths.journalPath).entries.find(
           (e) =>
             e.type === "attempt_accepted" &&
@@ -1273,14 +1326,22 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(rlSameSlotAcceptedRes.clientRequestId).toBe(rlSameSlotAcceptedCid);
         expect(rlSameSlotAcceptedRes.reattached).toBe(true);
         expect(rlSameSlotAcceptedRes.model).toBe("qwen-3-coder");
-        expect(launchRpcsFor(rlSameSlotAcceptedCid)).toHaveLength(1);
-        expect(fakeResume.launchedThreads.filter((t) => t.clientRequestId?.startsWith(rlSameSlotAcceptedCid))).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([rlSameSlotAcceptedCid]);
+        expect(drainLaunchedThreadCids()).toEqual([rlSameSlotAcceptedCid]);
         const rlSameSlotAcceptedRec = replayJournal(runPaths.journalPath).state.checkers[rlSameSlotAcceptedCid];
         expect(rlSameSlotAcceptedRec?.status).toBe("completed");
-        expect(rlSameSlotAcceptedRec?.cleanedUp).toBe(true);
+        // Sol R7 Blocker 1: reattaching from reconcileDispatchedPreparedChecker always sets projectPreserved: true
+        // so normal completion cleanup uses forceDelete: false and never force-deletes an archived bystander thread.
+        expect(rlSameSlotAcceptedRec?.cleanedUp).toBe(false);
+        expect(rlSameSlotAcceptedRec?.projectPreserved).toBe(true);
         expect(rlSameSlotAcceptedRec?.projectId).toBeDefined();
-        expect(fakeResume.projects.has(rlSameSlotAcceptedRec!.projectId!)).toBe(false);
-        expect(fakeResume.deletedProjectIds).toContain(rlSameSlotAcceptedRec!.projectId!);
+        expect(fakeResume.projects.has(rlSameSlotAcceptedRec!.projectId!)).toBe(true);
+        expect(fakeResume.deletedProjectIds).not.toContain(rlSameSlotAcceptedRec!.projectId!);
+        const acceptedDeletes = fakeResume.calls.filter(
+          (c) => c.toolName === "t3_project_delete" && c.args.projectId === rlSameSlotAcceptedRec!.projectId,
+        );
+        expect(acceptedDeletes.length).toBeGreaterThan(0);
+        expect(acceptedDeletes.every((c) => c.args.force === false)).toBe(true);
 
         // Sol R5 Finding 1b: T3 rejects launch with 429 (no thread created), then the SAME slot's route changes
         // during backoff (epoch 8 -> epoch 9). Reconcile must clean up the original prepared project before
@@ -1345,6 +1406,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(sameSlotRejectedBumped).toBe(true);
         expect(rlSameSlotRejectedRes.clientRequestId).toBe(`${rlSameSlotRejectedCid}:e9`);
         expect(rlSameSlotRejectedRes.model).toBe("qwen-3-coder");
+        expect(drainLaunchCids()).toEqual([rlSameSlotRejectedCid, `${rlSameSlotRejectedCid}:e9`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${rlSameSlotRejectedCid}:e9`]);
         const afterRejectedState = replayJournal(runPaths.journalPath).state;
         const origRejectedRec = afterRejectedState.checkers[rlSameSlotRejectedCid];
         expect(origRejectedRec?.cleanedUp).toBe(true);
@@ -1417,6 +1480,9 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
                 clientRequestId: `unrelated-bystander-${runId}`,
               })) as { threadId?: string };
               unrelatedBystanderThreadId = String(bystander.threadId ?? "");
+              // Sol R7 Blocker 1: archive the bystander so t3_thread_list omits it during reattachment;
+              // reconcileDispatchedPreparedChecker must still set projectPreserved: true so cleanup never force-deletes it.
+              fakeResume.setThreadState(unrelatedBystanderThreadId, { archived: true });
               appendJournalEvent(runPaths.journalPath, {
                 runId,
                 type: "assignment_epoch",
@@ -1448,7 +1514,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(rlUnrelatedRes.clientRequestId).toBe(rlSameSlotUnrelatedCid);
         expect(rlUnrelatedRes.reattached).toBe(true);
         expect(rlUnrelatedRes.model).toBe("qwen-3-coder");
-        expect(launchRpcsFor(rlSameSlotUnrelatedCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([rlSameSlotUnrelatedCid, `unrelated-bystander-${runId}`]);
+        expect(drainLaunchedThreadCids()).toEqual([rlSameSlotUnrelatedCid, `unrelated-bystander-${runId}`]);
         const unrelatedRec = replayJournal(runPaths.journalPath).state.checkers[rlSameSlotUnrelatedCid];
         expect(unrelatedRec?.status).toBe("completed");
         expect(unrelatedRec?.cleanedUp).toBe(false);
@@ -1463,6 +1530,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         );
         expect(unrelatedDeletes.length).toBeGreaterThan(0);
         expect(unrelatedDeletes.every((c) => c.args.force === false)).toBe(true);
+        // Unarchive the bystander to verify it survived intact inside the preserved project.
+        fakeResume.setThreadState(unrelatedBystanderThreadId, { archived: false });
         const listedAfterUnrelated = (await resumeClient.callTool("t3_thread_list", {
           projectId: unrelatedRec!.projectId!,
           limit: 50,
@@ -1491,6 +1560,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         });
         expect(unrelatedCachedRes.clientRequestId).toBe(rlSameSlotUnrelatedCid);
         expect(unrelatedCachedRes.reattached).toBe(true);
+        expect(drainLaunchCids()).toEqual([]);
+        expect(drainLaunchedThreadCids()).toEqual([]);
         expect(fakeResume.projects.has(unrelatedRec!.projectId!)).toBe(true);
         expect(
           fakeResume.calls.filter(
@@ -1577,8 +1648,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(hiddenRecAfterRun1?.projectPreserved).toBe(true);
         expect(hiddenRecAfterRun1?.projectId).toBeDefined();
         expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
-        expect(launchRpcsFor(`${rlHiddenArchivedCid}:e11`)).toHaveLength(0);
-        expect(launchRpcsFor(rlHiddenArchivedCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([rlHiddenArchivedCid]);
+        expect(drainLaunchedThreadCids()).toEqual([rlHiddenArchivedCid]);
 
         // Normal resume at epoch 11 while the accepted thread is still hidden must NOT treat the old attempt as
         // undispatched or launch a replacement under :e11.
@@ -1606,8 +1677,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         }
         expect(hiddenErr2).toBeInstanceOf(Error);
         expect(String(hiddenErr2)).toMatch(/not empty/u);
-        expect(launchRpcsFor(`${rlHiddenArchivedCid}:e11`)).toHaveLength(0);
-        expect(launchRpcsFor(rlHiddenArchivedCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([]);
+        expect(drainLaunchedThreadCids()).toEqual([]);
         expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
         expect(
           fakeResume.calls.filter(
@@ -1637,8 +1708,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(hiddenResumed.clientRequestId).toBe(rlHiddenArchivedCid);
         expect(hiddenResumed.reattached).toBe(true);
         expect(hiddenResumed.model).toBe("deepseek-r2");
-        expect(launchRpcsFor(`${rlHiddenArchivedCid}:e11`)).toHaveLength(0);
-        expect(launchRpcsFor(rlHiddenArchivedCid)).toHaveLength(1);
+        expect(drainLaunchCids()).toEqual([]);
+        expect(drainLaunchedThreadCids()).toEqual([]);
         const hiddenRecFinal = replayJournal(runPaths.journalPath).state.checkers[rlHiddenArchivedCid];
         expect(hiddenRecFinal?.status).toBe("completed");
         expect(hiddenRecFinal?.transcriptScanned).toBe(true);
@@ -1650,6 +1721,169 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
             (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId && c.args.force === true,
           ),
         ).toHaveLength(0);
+
+        // Sol R7 Blocker 2: A crash after successful cleanup of an old prepared attempt leaves it
+        // status="prepared", cleanedUp=true (with launchDispatched preserved by checker_cleaned_up).
+        // Resume must treat cleaned-up prepared attempts (both baseCid and :eN) as retired and advance
+        // to the replacement :eN request ID instead of failing on model mismatch.
+        const retiredBaseCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:retired-prep-base`;
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_prepared",
+          stage: "checker",
+          transitionId: `${retiredBaseCid}:prepared`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: retiredBaseCid,
+            projectId: "proj-retired-base",
+            modelSelection: { provider: "openrouter", model: "deepseek-r2" },
+            provider: "openrouter",
+            model: "deepseek-r2",
+            assignmentEpoch: 10,
+            family: "cat-zeta",
+            canonicalModel: "deepseek/deepseek-r2",
+            resolvedRoute: "route-kwa-e10-unrelated",
+            launchDispatched: false,
+          },
+        });
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_progress",
+          stage: "checker",
+          transitionId: `${retiredBaseCid}:dispatch`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: retiredBaseCid,
+            projectId: "proj-retired-base",
+            modelSelection: { provider: "openrouter", model: "deepseek-r2" },
+            provider: "openrouter",
+            model: "deepseek-r2",
+            launchDispatched: true,
+          },
+        });
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_cleaned_up",
+          stage: "checker",
+          transitionId: `${retiredBaseCid}:cleaned`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: retiredBaseCid,
+            projectId: "proj-retired-base",
+            modelSelection: { provider: "openrouter", model: "deepseek-r2" },
+            provider: "openrouter",
+            model: "deepseek-r2",
+          },
+        });
+        const retiredBaseReplayed = replayJournal(runPaths.journalPath).state.checkers[retiredBaseCid];
+        expect(retiredBaseReplayed?.status).toBe("prepared");
+        expect(retiredBaseReplayed?.cleanedUp).toBe(true);
+        expect(retiredBaseReplayed?.launchDispatched).toBe(true);
+        const retiredBaseRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch11,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: retiredBaseCid,
+        });
+        expect(retiredBaseRes.clientRequestId).toBe(`${retiredBaseCid}:e11`);
+        expect(retiredBaseRes.model).toBe("qwen-3-coder");
+        expect(drainLaunchCids()).toEqual([`${retiredBaseCid}:e11`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${retiredBaseCid}:e11`]);
+
+        // Also verify a cleaned-up prepared :e10 attempt is treated as retired and advances to :e11.
+        const retiredEpochCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:retired-prep-epoch`;
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_prepared",
+          stage: "checker",
+          transitionId: `${retiredEpochCid}:e10:prepared`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: `${retiredEpochCid}:e10`,
+            projectId: "proj-retired-e10",
+            modelSelection: { provider: "openrouter", model: "deepseek-r2" },
+            provider: "openrouter",
+            model: "deepseek-r2",
+            assignmentEpoch: 10,
+            family: "cat-zeta",
+            canonicalModel: "deepseek/deepseek-r2",
+            resolvedRoute: "route-kwa-e10-unrelated",
+            launchDispatched: true,
+          },
+        });
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_cleaned_up",
+          stage: "checker",
+          transitionId: `${retiredEpochCid}:e10:cleaned`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: `${retiredEpochCid}:e10`,
+            projectId: "proj-retired-e10",
+            modelSelection: { provider: "openrouter", model: "deepseek-r2" },
+            provider: "openrouter",
+            model: "deepseek-r2",
+          },
+        });
+        const retiredEpochReplayed = replayJournal(runPaths.journalPath).state.checkers[`${retiredEpochCid}:e10`];
+        expect(retiredEpochReplayed?.status).toBe("prepared");
+        expect(retiredEpochReplayed?.cleanedUp).toBe(true);
+        expect(retiredEpochReplayed?.launchDispatched).toBe(true);
+        const retiredEpochRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch11,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: retiredEpochCid,
+        });
+        expect(retiredEpochRes.clientRequestId).toBe(`${retiredEpochCid}:e11`);
+        expect(retiredEpochRes.model).toBe("qwen-3-coder");
+        expect(drainLaunchCids()).toEqual([`${retiredEpochCid}:e11`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${retiredEpochCid}:e11`]);
       } finally {
         await resumeClient.close();
         fakeResume.stop();
@@ -2144,6 +2378,94 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           },
         }),
       ).toThrow(PipelineInvariantError);
+      // (e) Assignment epoch recorded AFTER attempt.startedSeq and BEFORE attempt.completedSeq -> rejected
+      // (both with assignmentEpoch=1 and when assignmentEpoch is omitted).
+      const postLaunchEpochRouting = {
+        ...fakeEpochRouting,
+        epochs: [{ ...fakeEpochRouting.epochs[0]!, recordedSeq: 4 }],
+      };
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: postLaunchEpochRouting,
+          checkers: {
+            ...seeded.checkers,
+            [postDecidedKeySpecCid]: {
+              ...laterHarnessReceipt,
+              clientRequestId: postDecidedKeySpecCid,
+              startedSeq: 2,
+              completedSeq: seeded.keyStage!.decidedSeq - 1,
+            },
+          },
+        }),
+      ).toThrow(PipelineInvariantError);
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: postLaunchEpochRouting,
+          checkers: {
+            ...seeded.checkers,
+            [`fullsend:${runId}:key:key_writer_a:${baseSha}:r2`]: {
+              ...laterHarnessReceipt,
+              clientRequestId: `fullsend:${runId}:key:key_writer_a:${baseSha}:r2`,
+              assignmentEpoch: undefined,
+              startedSeq: 2,
+              completedSeq: seeded.keyStage!.decidedSeq - 1,
+            },
+          },
+        }),
+      ).toThrow(PipelineInvariantError);
+      // (f) Pre-launch epoch (recordedSeq <= startedSeq) with exact 6-field match passes, while any mismatch
+      // in options/canonicalModel/resolvedRoute/family is rejected.
+      const validPreLaunchReceipt = {
+        ...laterHarnessReceipt,
+        clientRequestId: postDecidedKeySpecCid,
+        startedSeq: 2,
+        completedSeq: seeded.keyStage!.decidedSeq - 1,
+      };
+      expect(() =>
+        assertReplayedKeyStageValid(forgedDecision, {
+          runId,
+          baseSha,
+          expectedRequestSha256: requestSha256,
+          lock: effLockAfterKwaReassign,
+          baseLock: v2Lock,
+          routing: preEpoch1Routing,
+          checkers: {
+            ...seeded.checkers,
+            [postDecidedKeySpecCid]: validPreLaunchReceipt,
+          },
+        }),
+      ).not.toThrow();
+      for (const badPatch of [
+        { modelSelection: { provider: "openrouter", model: "deepseek-r2", options: [{ id: "effort", value: "low" }] } },
+        { canonicalModel: undefined },
+        { resolvedRoute: "route-wrong" },
+        { family: undefined },
+      ]) {
+        expect(() =>
+          assertReplayedKeyStageValid(forgedDecision, {
+            runId,
+            baseSha,
+            expectedRequestSha256: requestSha256,
+            lock: effLockAfterKwaReassign,
+            baseLock: v2Lock,
+            routing: preEpoch1Routing,
+            checkers: {
+              ...seeded.checkers,
+              [postDecidedKeySpecCid]: { ...validPreLaunchReceipt, ...badPatch },
+            },
+          }),
+        ).toThrow(PipelineInvariantError);
+      }
 
       // T-95f2556f: synthetic refactor-part writers require recorded refactorScope and must match the
       // assignments in force at record.decidedSeq (rejecting assignments recorded after decidedSeq).

@@ -319,6 +319,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       waitStartedAtMs: prev?.waitStartedAtMs,
       lastProgressAtMs: prev?.lastProgressAtMs,
       lastItemCount: prev?.lastItemCount,
+      launchDispatched: readBool(p.launchDispatched) ?? prev?.launchDispatched,
       ...carriedRepairMetadata(prev),
       softCapRequested: prev?.softCapRequested,
       ...carriedTranscriptScan(prev),

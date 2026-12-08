@@ -926,6 +926,28 @@ function extractCheckerEpoch(clientRequestId: string): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+function normalizeModelOptionsForComparison(
+  options: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }> | undefined,
+): ReadonlyArray<readonly [string, string | boolean]> {
+  if (!options || options.length === 0) return [];
+  return [...options]
+    .map((o) => [o.id, o.value] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]) || String(a[1]).localeCompare(String(b[1])));
+}
+
+function modelOptionsEqual(
+  a: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }> | undefined,
+  b: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }> | undefined,
+): boolean {
+  const normA = normalizeModelOptionsForComparison(a);
+  const normB = normalizeModelOptionsForComparison(b);
+  if (normA.length !== normB.length) return false;
+  for (let i = 0; i < normA.length; i++) {
+    if (normA[i]![0] !== normB[i]![0] || normA[i]![1] !== normB[i]![1]) return false;
+  }
+  return true;
+}
+
 export function assertReplayedKeyStageValid(
   record: KeyStageRecord,
   params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock" | "baseLock"> & {
@@ -1002,33 +1024,14 @@ export function assertReplayedKeyStageValid(
       if (attempt.family !== undefined && attempt.family !== writer.family) {
         return false;
       }
-      const matchesEpochProvenance = (cfg: RoleLockConfig): boolean => {
-        if (
-          attempt.resolvedRoute !== undefined &&
-          "resolvedRoute" in cfg &&
-          cfg.resolvedRoute !== undefined &&
-          resolvedRouteKey(attempt.resolvedRoute) !== resolvedRouteKey(cfg.resolvedRoute)
-        ) {
-          return false;
-        }
-        if (
-          attempt.canonicalModel !== undefined &&
-          "canonicalModel" in cfg &&
-          cfg.canonicalModel !== undefined &&
-          attempt.canonicalModel !== cfg.canonicalModel
-        ) {
-          return false;
-        }
-        return matchesConfig(writer, cfg);
-      };
-      const effectiveEpoch = attempt.assignmentEpoch ?? extractCheckerEpoch(attempt.clientRequestId);
-      if (effectiveEpoch !== undefined) {
-        if (effectiveEpoch > 0) {
-          const epochEntry = (params.routing?.epochs ?? []).find((e) => e.epoch === effectiveEpoch);
+      if (attempt.assignmentEpoch !== undefined) {
+        const launchEpoch = attempt.assignmentEpoch;
+        if (launchEpoch > 0) {
+          const epochEntry = (params.routing?.epochs ?? []).find((e) => e.epoch === launchEpoch);
           if (
             !epochEntry ||
-            epochEntry.recordedSeq >= record.decidedSeq ||
-            epochEntry.recordedSeq >= attempt.completedSeq!
+            epochEntry.recordedSeq > attempt.startedSeq ||
+            epochEntry.recordedSeq >= record.decidedSeq
           ) {
             return false;
           }
@@ -1036,27 +1039,70 @@ export function assertReplayedKeyStageValid(
         let epochCfg: RoleLockConfig = baseCfg;
         let bestEpoch = 0;
         for (const e of params.routing?.epochs ?? []) {
-          if (
-            e.epoch <= effectiveEpoch &&
-            e.epoch >= bestEpoch &&
-            e.recordedSeq < record.decidedSeq &&
-            e.recordedSeq < attempt.completedSeq! &&
-            e.assignments[slot]
-          ) {
+          if (e.recordedSeq > attempt.startedSeq || e.recordedSeq >= record.decidedSeq) {
+            continue;
+          }
+          if (e.epoch > launchEpoch && e.assignments[slot]) {
+            return false;
+          }
+          if (e.epoch <= launchEpoch && e.epoch >= bestEpoch && e.assignments[slot]) {
             epochCfg = e.assignments[slot]!;
             bestEpoch = e.epoch;
           }
         }
-        return matchesEpochProvenance(epochCfg);
+        if (!matchesConfig(writer, epochCfg)) {
+          return false;
+        }
+        if (attempt.family !== epochCfg.family) {
+          return false;
+        }
+        if (!modelOptionsEqual(attempt.modelSelection?.options, epochCfg.options)) {
+          return false;
+        }
+        const expectedCanonical = "canonicalModel" in epochCfg ? epochCfg.canonicalModel : undefined;
+        if (attempt.canonicalModel !== expectedCanonical) {
+          return false;
+        }
+        const expectedRoute = "resolvedRoute" in epochCfg ? resolvedRouteKey(epochCfg.resolvedRoute) : undefined;
+        if (resolvedRouteKey(attempt.resolvedRoute) !== expectedRoute) {
+          return false;
+        }
+        return true;
       }
-      const preDecisionCfgs: RoleLockConfig[] = [
-        baseCfg,
-        ...(params.routing?.epochs ?? [])
-          .filter((e) => e.recordedSeq < record.decidedSeq && e.recordedSeq < attempt.completedSeq!)
-          .map((e) => e.assignments[slot])
-          .filter((a): a is NonNullable<typeof a> => Boolean(a)),
-      ];
-      return preDecisionCfgs.some((c) => matchesEpochProvenance(c));
+      // Historical launch evidence absent: retain the exact base lock check and never accept
+      // a post-launch or reassigned epoch without verified assignmentEpoch evidence.
+      const cidEpoch = extractCheckerEpoch(attempt.clientRequestId);
+      if (cidEpoch !== undefined && cidEpoch > 0) {
+        return false;
+      }
+      for (const e of params.routing?.epochs ?? []) {
+        if (e.recordedSeq <= attempt.startedSeq && e.recordedSeq < record.decidedSeq && e.assignments[slot]) {
+          return false;
+        }
+      }
+      if (!matchesConfig(writer, baseCfg)) {
+        return false;
+      }
+      if (attempt.family !== undefined && attempt.family !== baseCfg.family) {
+        return false;
+      }
+      if (attempt.modelSelection?.options !== undefined && !modelOptionsEqual(attempt.modelSelection.options, baseCfg.options)) {
+        return false;
+      }
+      if (
+        attempt.canonicalModel !== undefined &&
+        attempt.canonicalModel !== ("canonicalModel" in baseCfg ? baseCfg.canonicalModel : undefined)
+      ) {
+        return false;
+      }
+      if (
+        attempt.resolvedRoute !== undefined &&
+        resolvedRouteKey(attempt.resolvedRoute) !==
+          ("resolvedRoute" in baseCfg ? resolvedRouteKey(baseCfg.resolvedRoute) : undefined)
+      ) {
+        return false;
+      }
+      return true;
     });
   };
   if (
