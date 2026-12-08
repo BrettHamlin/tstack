@@ -240,7 +240,33 @@ export const earlyStages: PipelineStage = {
           keyWriterA: skipped("key_writer_a"), keyWriterB: skipped("key_writer_b"), skipReason: REFACTOR_KEY_SKIP_REASON,
         });
       }
-      const keyResult = await runKeyStage({
+      // The harness lane reads only the request and base, never the locked key spec, so it runs beside the key lane.
+      // Both lanes are drained before any stop or completion, so neither leaves a checker running behind it.
+      const harnessLane = harnessEnabled(opts.differentialHarness, env)
+        ? runHarnessKeyPhase({
+            runId,
+            runDir: runPaths.runDir,
+            requestPath: runPaths.requestPath,
+            journalPath: runPaths.journalPath,
+            repoRoot: replay.state.repoRoot!,
+            baseSha: replay.state.baseSha!,
+            expectedRequestSha256: replay.state.requestSha256!,
+            lock: preflight.lock!,
+            capabilities: preflight.capabilities!,
+            client,
+            state: replayJournal(runPaths.journalPath).state,
+            append: (payload) => append("harness_decided", "key", `${runId}:key:harness-decided`, payload),
+            waitPollTimeoutMs: opts.waitPollTimeoutMs,
+            noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+            wallTimeoutMs: opts.checkerWallTimeoutMs,
+            now: opts.nowMsFn,
+            sleep: opts.sleepMsFn,
+            runtimeMode: opts.checkerRuntimeMode,
+            env,
+            ...(refactorScope ? { zeroAllowed: true } : {}),
+          })
+        : undefined;
+      const keyLane = runKeyStage({
         runId,
         runDir: runPaths.runDir,
         requestPath: runPaths.requestPath,
@@ -261,6 +287,10 @@ export const earlyStages: PipelineStage = {
         ...(opts.oracleCrossCheckSeeds !== undefined ? { oracleCrossCheckSeeds: opts.oracleCrossCheckSeeds } : {}),
         ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
       });
+      const [keySettled, harnessSettled] = await Promise.allSettled([keyLane, harnessLane]);
+      // A key-lane failure or stop wins, as it did when the harness lane ran only after the key lane.
+      if (keySettled.status === "rejected") throw keySettled.reason;
+      const keyResult = keySettled.value;
       if (keyResult.status === "key_writer_disagreement") {
         return stopRun(
           "key",
@@ -298,29 +328,9 @@ export const earlyStages: PipelineStage = {
           },
         );
       }
-      if (harnessEnabled(opts.differentialHarness, env)) {
-        const harnessResult = await runHarnessKeyPhase({
-          runId,
-          runDir: runPaths.runDir,
-          requestPath: runPaths.requestPath,
-          journalPath: runPaths.journalPath,
-          repoRoot: replay.state.repoRoot!,
-          baseSha: replay.state.baseSha!,
-          expectedRequestSha256: replay.state.requestSha256!,
-          lock: preflight.lock!,
-          capabilities: preflight.capabilities!,
-          client,
-          state: replayJournal(runPaths.journalPath).state,
-          append: (payload) => append("harness_decided", "key", `${runId}:key:harness-decided`, payload),
-          waitPollTimeoutMs: opts.waitPollTimeoutMs,
-          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-          wallTimeoutMs: opts.checkerWallTimeoutMs,
-          now: opts.nowMsFn,
-          sleep: opts.sleepMsFn,
-          runtimeMode: opts.checkerRuntimeMode,
-          env,
-          ...(refactorScope ? { zeroAllowed: true } : {}),
-        });
+      if (harnessSettled.status === "rejected") throw harnessSettled.reason;
+      const harnessResult = harnessSettled.value;
+      if (harnessResult) {
         if (harnessResult.status === "stopped") return stopRun("key", harnessResult.stopReason, harnessResult.question);
         if (refactorScope && readHarnessDecision(runPaths.journalPath)?.status !== "provided") {
           return stopRun("key", "refactor_unverifiable", `This split part is a behavior-preserving refactor, but the differential harness was ruled not applicable, so it can't be verified. Resume with \`fullsend resume ${runId} --answer "<how to verify it>"\`.`);

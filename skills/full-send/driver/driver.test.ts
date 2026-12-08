@@ -241,7 +241,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
           expect(fail.stderr.trim()).toBe(`fullsend: Run lock '${init.runPaths.lockPath}' is held by an active worker.`);
         }
         expect(ctx.ghCreateCalls()).toBe(1);
-        expect(ctx.threadsMatching("key_writer_a").length).toBe(1);
+        expect(ctx.threadsMatching("key_writer_a-key-writer-a").length).toBe(1);
         expect(ctx.threadsMatching("key_writer_b").length).toBe(1);
         expect(ctx.threadsMatching("arbiter").length).toBe(1);
         const status = getRunStatus(init.runId, ctx.stateDir);
@@ -283,7 +283,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
         expect(statusAfter.stopReason).toBe("key_spec_ambiguous");
         expect(statusAfter.mcpUrl).toBe(ctx.fakeT3.mcpUrl);
         expect(statusAfter.completedStages).toEqual(["intake", "issue", "preflight"]);
-        expect(ctx.threadsMatching("key_writer_a").length).toBe(1);
+        expect(ctx.threadsMatching("key_writer_a-key-writer-a").length).toBe(1);
         expect(ctx.threadsMatching("key_writer_b").length).toBe(1);
         expect(ctx.threadsMatching("arbiter").length).toBe(1);
         expect(ctx.ghCreateCalls()).toBe(1);
