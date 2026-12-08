@@ -61,6 +61,7 @@ import {
   type ReplayedRunState,
   replayJournalIfPresent,
   type ReviewRoundRecord,
+  type RoutingStateRecord,
   writeFileAtomic,
 } from "./journal.ts";
 import { arbiterCheckEdgesForStage, edgesForSlots, evaluateDistinctFamilyEdges, type SlotName } from "./graph.ts";
@@ -918,7 +919,9 @@ function buildKeyStageResult(
 
 export function assertReplayedKeyStageValid(
   record: KeyStageRecord,
-  params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock">,
+  params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock"> & {
+    readonly routing?: RoutingStateRecord;
+  },
 ): void {
   if (record.baseSha !== params.baseSha || record.requestSha256 !== params.expectedRequestSha256) {
     throw new PipelineInvariantError(
@@ -927,13 +930,24 @@ export function assertReplayedKeyStageValid(
   }
   const lockA = requireSlotConfig(params.lock, "key_writer_a");
   const lockB = requireSlotConfig(params.lock, "key_writer_b");
+  const validForSlot = (slot: "key_writer_a" | "key_writer_b", baseCfg: typeof lockA) => {
+    const configs = [baseCfg];
+    if (isDynamicLock(params.lock)) {
+      for (const epochRec of params.routing?.epochs ?? []) {
+        const assigned = epochRec.assignments[slot];
+        if (assigned) configs.push(assigned);
+      }
+    }
+    return configs;
+  };
+  const matchesSlot = (
+    writer: KeyWriterDecisionSummary,
+    configs: ReadonlyArray<{ readonly family: string; readonly provider: string; readonly model: string }>,
+  ): boolean =>
+    configs.some((c) => writer.family === c.family && writer.provider === c.provider && writer.model === c.model);
   if (
-    record.keyWriterA.family !== lockA.family ||
-    record.keyWriterA.provider !== lockA.provider ||
-    record.keyWriterA.model !== lockA.model ||
-    record.keyWriterB.family !== lockB.family ||
-    record.keyWriterB.provider !== lockB.provider ||
-    record.keyWriterB.model !== lockB.model
+    !matchesSlot(record.keyWriterA, validForSlot("key_writer_a", lockA)) ||
+    !matchesSlot(record.keyWriterB, validForSlot("key_writer_b", lockB))
   ) {
     throw new PipelineInvariantError("Journaled key_stage_decided writer models/families disagree with lock file.");
   }
@@ -1060,7 +1074,12 @@ async function runOneKeyWriter(
     ...(dispatchOpts?.skipPreDispatchValidation ? { skipPreDispatchValidation: true } : {}),
   });
   const postState = replayJournalIfPresent(journalPath);
+  const matchedAssignment = [
+    ...(postState?.routing?.epochs ?? []).map((e) => e.assignments[role]),
+    getSlotConfig(params.lock, role),
+  ].find((a) => a && a.provider === checked.provider && a.model === checked.model);
   const resolvedFamily =
+    matchedAssignment?.family ??
     (postState ? effectiveAssignment(postState, role, params.lock)?.family : undefined) ??
     requireSlotConfig(params.lock, role).family;
   return {
@@ -1737,7 +1756,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   const replayed = replayJournalIfPresent(journalPath);
   if (replayed?.keyStage) {
-    assertReplayedKeyStageValid(replayed.keyStage, params);
+    assertReplayedKeyStageValid(replayed.keyStage, { ...params, routing: replayed.routing });
     return buildKeyStageResult(
       replayed.keyStage.decision,
       replayed.keyStage.baseSha,

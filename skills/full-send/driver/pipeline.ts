@@ -2562,7 +2562,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
         writeAtomic: writeFileAtomic,
       });
-      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, outcome.extra);
+      const keptHarness =
+        outcome.stage === "key"
+          ? Object.values(ctx.state().checkers)
+              .filter(
+                (c) =>
+                  c.clientRequestId.includes(":key:harness:") &&
+                  c.status === "started" &&
+                  !c.cleanedUp &&
+                  (!outcome.extra?.threadId || c.threadId !== outcome.extra.threadId),
+              )
+              .map((c) => c.clientRequestId)
+          : [];
+      const extra =
+        keptHarness.length > 0
+          ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
+          : outcome.extra;
+      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra);
     }
   } finally {
     if (ownedClient) await ownedClient.close();

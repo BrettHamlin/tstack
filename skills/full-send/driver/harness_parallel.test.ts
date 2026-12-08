@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendJournalEvent, parseJournalFile, replayJournal } from "./journal.ts";
+import { buildRunReportFromState, formatRunReportMarkdown } from "./report.ts";
 import { noContractKeyOut, withPipelineScenario } from "./test_helpers/pipeline_scenario.ts";
 
 let tmpDir = "";
@@ -98,5 +99,37 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     expect(lastHarnessDecided).toHaveLength(1);
     expect(lastHarnessDecided[0]!.seq).toBeLessThan(lastKeyDecided.seq);
     expect(harnessLaunches()).toBe(launchedBeforeResume);
+  });
+
+  // Thrown key error while harness checker is also stalled on approval: pendingHarnessCheckers must be
+  // collected, preserved through journal replay, and surfaced in the stop report.
+  await withPipelineScenario(tmpDir, "harness-parallel-thrown-stop", {}, async (s) => {
+    s.fake.setOutputHandler((args) => {
+      const msg = String(args.message ?? "");
+      if (msg.includes("## Differential harness (hidden from the builder)")) return harnessOut;
+      return noContractKeyOut();
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "stalled_on_approval",
+      pendingRequestCount: 1,
+      remaining: 10,
+      match: (_args, thread) =>
+        Boolean(
+          thread?.clientRequestId?.includes(":key:key_writer_a:") ||
+            thread?.clientRequestId?.includes(":key:harness:write:"),
+        ),
+    });
+    const init = s.initRun({ requestBytes: Buffer.from("Simultaneous key + harness approval stall.\n", "utf8") });
+    const stopped = await s.run({ differentialHarness: true });
+    const expectedHarnessCid = `fullsend:${init.runId}:key:harness:write:${s.baseSha}`;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.runStopped?.stage).toBe("key");
+    expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+    expect(stopped.runStopped?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
+    const replayed = replayJournal(init.runPaths.journalPath).state;
+    expect(replayed.runStopped?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
+    const report = buildRunReportFromState(replayed);
+    expect(report.stop?.pendingHarnessCheckers).toEqual([expectedHarnessCid]);
+    expect(formatRunReportMarkdown(report)).toContain(`- **Pending Harness Checkers:** \`${expectedHarnessCid}\``);
   });
 }, 60_000);

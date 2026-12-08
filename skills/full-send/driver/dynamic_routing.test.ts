@@ -565,6 +565,126 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         await raceClient.close();
         fakeRace.stop();
       }
+
+      // Stale-epoch fence -> :eN retry -> approval stall -> normal resume at current epoch must reattach to :eN
+      // without redispatching; and a subsequent slot reassignment must not invalidate the completed receipt.
+      const keyBrief = assembleBrief({
+        runDir: runPaths.runDir,
+        requestPath: runPaths.requestPath,
+        expectedRequestSha256: replayJournal(runPaths.journalPath).state.requestSha256!,
+        role: "key_writer_a",
+        briefId: `key-writer-a-${baseSha.slice(0, 12)}`,
+        baseSha,
+        keyPhase: "spec",
+      });
+      const keyBaseCid = `fullsend:${runId}:key:key_writer_a:${baseSha}`;
+      const fakeResume = startFakeT3Server({
+        capabilities: makeOpaqueCapabilities(),
+        outputHandler: () => ({
+          status: "no_contract",
+          oracle_command: null,
+          rules: [],
+          reason: "No deterministic contract.",
+        }),
+      });
+      fakeResume.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1, remaining: 1 });
+      const resumeClient = new McpClient({ mcpUrl: fakeResume.mcpUrl, token: fakeResume.token });
+      await resumeClient.initialize();
+      try {
+        // Epoch 2 is stale (current epoch is 3): launch fence forces retry under :e3, which then stalls on approval.
+        await expect(
+          runChecker({
+            runId,
+            runDir: runPaths.runDir,
+            requestPath: runPaths.requestPath,
+            journalPath: runPaths.journalPath,
+            repoRoot: repoDir,
+            role: "key_writer_a",
+            commitSha: baseSha,
+            baseSha,
+            brief: keyBrief,
+            lock: v2Lock,
+            capabilities: makeOpaqueCapabilities(),
+            client: resumeClient,
+            clientRequestId: keyBaseCid,
+            expectedEpoch: 2,
+            skipPreDispatchValidation: true,
+          }),
+        ).rejects.toThrow(/approval/iu);
+        expect(fakeResume.launchedThreads).toHaveLength(1);
+        expect(fakeResume.launchedThreads[0]!.clientRequestId).toBe(`${keyBaseCid}:e3`);
+
+        // Normal resume at current epoch 3 with unsuffixed baseCid must find and reattach to :e3 (no redispatch).
+        fakeResume.setThreadState(fakeResume.launchedThreads[0]!.threadId, { status: "completed", pendingRequestCount: 0 });
+        const resumed = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: keyBaseCid,
+          expectedEpoch: 3,
+          skipPreDispatchValidation: true,
+        });
+        expect(resumed.reattached).toBe(true);
+        expect(resumed.clientRequestId).toBe(`${keyBaseCid}:e3`);
+        expect(resumed.model).toBe(v2Lock.roles.key_writer_a.model);
+        expect(fakeResume.launchedThreads).toHaveLength(1);
+
+        // Harness reassigns key_writer_a at epoch 4 -> completed key_writer_a receipt must remain valid on resume.
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "assignment_epoch",
+          stage: "key",
+          transitionId: `${runId}:routing:epoch:4`,
+          payload: {
+            epoch: 4,
+            snapshotId: "snap-dyn-004",
+            mode: "resolve_remaining",
+            assignments: {
+              key_writer_a: {
+                ...v2Lock.roles.key_writer_a,
+                provider: "openrouter",
+                model: "deepseek-r2",
+                canonicalModel: "deepseek/deepseek-r2",
+                family: "cat-zeta",
+                resolvedRoute: "route-kwa-4",
+              },
+            },
+          },
+        });
+        const cachedAfterReassign = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: keyBaseCid,
+          expectedEpoch: 4,
+          skipPreDispatchValidation: true,
+        });
+        expect(cachedAfterReassign.reattached).toBe(true);
+        expect(cachedAfterReassign.clientRequestId).toBe(`${keyBaseCid}:e3`);
+        expect(cachedAfterReassign.model).toBe(v2Lock.roles.key_writer_a.model);
+        expect(fakeResume.launchedThreads).toHaveLength(1);
+      } finally {
+        await resumeClient.close();
+        fakeResume.stop();
+      }
     } finally {
       await client.close();
       fake.stop();

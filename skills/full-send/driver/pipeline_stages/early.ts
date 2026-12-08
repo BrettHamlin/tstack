@@ -374,6 +374,7 @@ export const earlyStages: PipelineStage = {
           baseSha: replay.state.baseSha!,
           expectedRequestSha256: replay.state.requestSha256!,
           lock: preflight.lock!,
+          routing: replay.state.routing,
         });
       } catch (invErr) {
         throw new PipelineInvariantError(invErr instanceof Error ? invErr.message : String(invErr));

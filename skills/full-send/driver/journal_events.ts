@@ -832,6 +832,8 @@ export interface StageStoppedPayload {
   readonly roundsUsed?: number;
   readonly headSha?: string;
   readonly openFindings?: ReadonlyArray<ReviewerFinding>;
+  /** Harness checkers kept for resume (live remote thread) when a key-lane stop won over the harness lane. */
+  readonly pendingHarnessCheckers?: ReadonlyArray<string>;
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
@@ -957,6 +959,8 @@ export interface RunStoppedBase {
   readonly drawSeed?: string;
   readonly disagreementIds?: ReadonlyArray<string>;
   readonly earliestResetAt?: string;
+  /** Harness checkers kept for resume (live remote thread) when a key-lane stop won over the harness lane. */
+  readonly pendingHarnessCheckers?: ReadonlyArray<string>;
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
@@ -992,8 +996,6 @@ export interface RunStoppedPayload extends RunStoppedBase {
   readonly checkoutDir?: string;
   readonly scannedItems?: number;
   readonly violations?: ReadonlyArray<CheckerForbiddenToolViolation>;
-  /** Harness checkers kept for resume (live remote thread) when a key-lane stop won over the harness lane. */
-  readonly pendingHarnessCheckers?: ReadonlyArray<string>;
 }
 
 export interface RunStoppedRecord extends RunStoppedBase {
