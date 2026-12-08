@@ -32,6 +32,8 @@ import {
   assertReservationEpochFresh,
   checkServedModelConsistency,
   executeWithSlotFailover,
+  resolvedRouteKey,
+  StaleEpochFenceError,
 } from "./routing.ts";
 import {
   type CheckerOutputByRole,
@@ -67,6 +69,7 @@ import {
 import {
   createT3Port,
   type T3ListedProject,
+  type T3ListedThread,
   type T3ThreadItem,
   type T3ThreadLaunchReply,
   type T3ThreadSendReply,
@@ -594,21 +597,109 @@ function toModelSelection(cfg: RoleLockConfig): ModelSelection {
   };
 }
 
+function roleAssignmentsEqual(a: RoleLockConfig, b: RoleLockConfig): boolean {
+  if (!modelSelectionsEqual(toModelSelection(a), toModelSelection(b))) return false;
+  if (a.family !== b.family) return false;
+  const routeA = "resolvedRoute" in a ? resolvedRouteKey(a.resolvedRoute) : undefined;
+  const routeB = "resolvedRoute" in b ? resolvedRouteKey(b.resolvedRoute) : undefined;
+  return routeA === routeB;
+}
+
+function assignmentAtEpoch(
+  baseLock: LockFile,
+  replayedState: ReplayedRunState | undefined,
+  slot: SlotName,
+  epoch: number,
+): RoleLockConfig | undefined {
+  let cfg = getSlotConfig(baseLock, slot);
+  if (!isDynamicLock(baseLock)) return cfg;
+  for (const epochRec of replayedState?.routing?.epochs ?? []) {
+    if (epochRec.epoch <= epoch && epochRec.assignments[slot]) {
+      cfg = epochRec.assignments[slot]!;
+    }
+  }
+  return cfg;
+}
+
+function assignmentAtSeq(
+  baseLock: LockFile,
+  replayedState: ReplayedRunState | undefined,
+  slot: SlotName,
+  seq: number,
+): { readonly config: RoleLockConfig; readonly epoch: number } | undefined {
+  let cfg = getSlotConfig(baseLock, slot);
+  if (!cfg) return undefined;
+  let epoch = 0;
+  if (!isDynamicLock(baseLock)) return { config: cfg, epoch };
+  let bestSeq = -1;
+  for (const epochRec of replayedState?.routing?.epochs ?? []) {
+    if (epochRec.recordedSeq <= seq && epochRec.recordedSeq >= bestSeq && epochRec.assignments[slot]) {
+      cfg = epochRec.assignments[slot]!;
+      epoch = epochRec.epoch;
+      bestSeq = epochRec.recordedSeq;
+    }
+  }
+  return { config: cfg, epoch };
+}
+
 function collectValidSlotConfigsForLock(
   lock: LockFile,
   slot: SlotName,
   replayedState: ReplayedRunState | undefined,
   currentConfig: RoleLockConfig,
 ): ReadonlyArray<RoleLockConfig> {
-  const configs: RoleLockConfig[] = [currentConfig];
-  if (!isDynamicLock(lock)) return configs;
+  if (!isDynamicLock(lock)) return [currentConfig];
+  // Put historical assignments (base + epochs) before currentConfig so route-only reassignments
+  // do not shadow earlier launch configs during historical lookups.
+  const configs: RoleLockConfig[] = [];
   const baseCfg = getSlotConfig(lock, slot);
   if (baseCfg) configs.push(baseCfg);
   for (const epochRec of replayedState?.routing?.epochs ?? []) {
     const assigned = epochRec.assignments[slot];
     if (assigned) configs.push(assigned);
   }
+  configs.push(currentConfig);
   return configs;
+}
+
+function resolveHistoricalRoleConfig(params: {
+  readonly existing: CheckerRunRecord;
+  readonly validSlotConfigs: ReadonlyArray<RoleLockConfig>;
+  readonly replayedState: ReplayedRunState | undefined;
+  readonly slot: SlotName;
+  readonly baseLock: LockFile;
+  readonly fallback: RoleLockConfig;
+}): RoleLockConfig {
+  const { existing, validSlotConfigs, replayedState, slot, baseLock, fallback } = params;
+  const recordedSelection = existing.modelSelection;
+  if (!recordedSelection) return fallback;
+  const recordedRouteKey = resolvedRouteKey(existing.resolvedRoute);
+  const matchesExisting = (cfg: RoleLockConfig, requireRoute: boolean): boolean => {
+    if (!modelSelectionsEqual(toModelSelection(cfg), recordedSelection)) return false;
+    if (existing.family !== undefined && cfg.family !== existing.family) return false;
+    if (requireRoute && recordedRouteKey !== undefined) {
+      const cfgRouteKey = "resolvedRoute" in cfg ? resolvedRouteKey(cfg.resolvedRoute) : undefined;
+      if (cfgRouteKey !== recordedRouteKey) return false;
+    }
+    return true;
+  };
+  if (existing.assignmentEpoch !== undefined) {
+    const epochCfg = assignmentAtEpoch(baseLock, replayedState, slot, existing.assignmentEpoch);
+    if (epochCfg && matchesExisting(epochCfg, recordedRouteKey !== undefined)) {
+      return epochCfg;
+    }
+  }
+  if (recordedRouteKey !== undefined) {
+    const exactRouteMatch = validSlotConfigs.find((cfg) => matchesExisting(cfg, true));
+    if (exactRouteMatch) return exactRouteMatch;
+  }
+  if (existing.startedSeq !== undefined) {
+    const seqMatch = assignmentAtSeq(baseLock, replayedState, slot, existing.startedSeq);
+    if (seqMatch && matchesExisting(seqMatch.config, false)) {
+      return seqMatch.config;
+    }
+  }
+  return validSlotConfigs.find((cfg) => matchesExisting(cfg, false)) ?? fallback;
 }
 
 function findResumableEpochCid(
@@ -1659,12 +1750,131 @@ export async function cleanupRetainedChecker(
               )
             : findProjectByWorkspaceRoot(client, rec.checkoutDir))) ?? undefined
         : undefined);
+    let resolvedThreadId: string | undefined = rec.threadId;
+    let resolvedThreadRunId: string | undefined = rec.threadRunId;
+    let forceDeleteProject = rec.projectPreserved !== true;
+
+    // Resolve any accepted thread in the dedicated temporary project before deletion when threadId is missing
+    // (e.g. lost launch reply with launchDispatched: true), so no accepted checker thread is ever force-deleted unscanned.
+    if (!resolvedThreadId && projectId) {
+      const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
+        options?.rpcTimeoutMs !== undefined
+          ? raceWithShortTimeout(promise, options.rpcTimeoutMs, label, options.scheduleTimer)
+          : promise;
+      const port = createT3Port(client);
+      const listedThreads: T3ListedThread[] = [];
+      let projectAlreadyGone = false;
+      try {
+        let cursor: number | undefined;
+        let exhaustedPages = false;
+        for (let page = 0; page < 500; page += 1) {
+          const res = await boundRpc(
+            port.listThreads({
+              projectId,
+              limit: 50,
+              includeSubagents: true,
+              ...(cursor !== undefined ? { cursor } : {}),
+            }),
+            "t3_thread_list",
+          );
+          if (!res.hasThreadsArray) {
+            throw new Error(
+              `t3_thread_list for retained checker project '${projectId}' returned a missing or non-array threads payload; refusing destructive deletion.`,
+            );
+          }
+          listedThreads.push(...res.threads);
+          if (res.rawNextCursor === null) {
+            exhaustedPages = true;
+            break;
+          }
+          if (
+            res.nextCursor === undefined ||
+            res.nextCursor === null ||
+            (cursor !== undefined && res.nextCursor <= cursor)
+          ) {
+            throw new Error(
+              `t3_thread_list for retained checker project '${projectId}' returned an invalid or non-advancing nextCursor (${String(res.rawNextCursor)}); refusing destructive deletion.`,
+            );
+          }
+          cursor = res.nextCursor;
+        }
+        if (!exhaustedPages) {
+          throw new Error(
+            `t3_thread_list for retained checker project '${projectId}' did not finish pagination within 500 pages; refusing destructive deletion.`,
+          );
+        }
+      } catch (listErr) {
+        if (listErr instanceof McpToolError) {
+          const registered = await boundRpc(listRegisteredProjects(client), "t3_project_list");
+          if (!registered.some((p) => p.id === projectId)) {
+            projectAlreadyGone = true;
+          } else {
+            throw listErr;
+          }
+        } else {
+          throw listErr;
+        }
+      }
+
+      if (!projectAlreadyGone) {
+        if (listedThreads.length === 0) {
+          // Refuse forced deletion if T3 secretly holds an archived/hidden thread omitted from t3_thread_list.
+          forceDeleteProject = false;
+        } else {
+          const expectedTitle = formatExpectedCheckerTitle(
+            asCheckerRole(rec.role),
+            rec.briefId,
+            clientRequestId.endsWith(":cap-retry-2") ? 2 : 1,
+          );
+          let matched = listedThreads.find((t) => t.clientRequestId === clientRequestId);
+          if (!matched) {
+            for (const candidate of listedThreads) {
+              const candId = candidate.threadId ?? candidate.id;
+              if (!candId) continue;
+              try {
+                const read = await boundRpc(
+                  port.readThread({ threadId: candId, view: "messages", limit: 1 }),
+                  "t3_thread_read",
+                );
+                const runMatch = read.recentRuns.find((r) => r.clientRequestId === clientRequestId);
+                if (runMatch) {
+                  matched = candidate;
+                  if (runMatch.runId) resolvedThreadRunId = runMatch.runId;
+                  break;
+                }
+              } catch (readErr) {
+                if (readErr instanceof TokenExpiredError) throw readErr;
+              }
+            }
+          }
+          if (!matched) {
+            matched = listedThreads.find((t) => t.title === expectedTitle);
+          }
+          if (!matched && listedThreads.length === 1) {
+            matched = listedThreads[0];
+          }
+          if (matched) {
+            resolvedThreadId = matched.threadId ?? matched.id;
+          }
+          const hasUnverifiedOtherThread =
+            !resolvedThreadId ||
+            listedThreads.some((t) => {
+              const tid = t.threadId ?? t.id;
+              return !tid || tid !== resolvedThreadId;
+            });
+          if (hasUnverifiedOtherThread) {
+            forceDeleteProject = false;
+          }
+        }
+      }
+    }
+
     // Fix E (R-P4): Scan and persist checker transcript BEFORE deleting the retained checker project.
-    if (rec.threadId) {
+    if (resolvedThreadId) {
       try {
         const stopOutcome = await requestAndConfirmInterrupt(client, {
-          threadId: rec.threadId,
-          runId: rec.threadRunId,
+          threadId: resolvedThreadId,
+          runId: resolvedThreadRunId,
           reason: "Interrupting retained checker thread before transcript scan and cleanup.",
           clientRequestId: `${clientRequestId}:retained-interrupt`,
           rpcTimeoutMs: options?.rpcTimeoutMs ?? CAP_RECOVERY_RPC_TIMEOUT_MS,
@@ -1673,7 +1883,7 @@ export async function cleanupRetainedChecker(
         if (!stopOutcome.interrupted) {
           throw new Error(
             stopOutcome.interruptError ??
-              `Retained checker thread '${rec.threadId}' could not be stopped before transcript scan.`,
+              `Retained checker thread '${resolvedThreadId}' could not be stopped before transcript scan.`,
           );
         }
         const scan = await scanAndPersistForChecker({
@@ -1689,8 +1899,8 @@ export async function cleanupRetainedChecker(
           commitSha: rec.commitSha,
           projectId,
           checkoutDir: rec.checkoutDir,
-          threadId: rec.threadId,
-          threadRunId: rec.threadRunId,
+          threadId: resolvedThreadId,
+          threadRunId: resolvedThreadRunId,
           modelSelection: rec.modelSelection,
           shouldJournal: true,
           requireQuiescence: false,
@@ -1701,7 +1911,7 @@ export async function cleanupRetainedChecker(
         if (!scan.ok && !forbiddenErr) {
           forbiddenErr = new CheckerForbiddenToolError({
             role: asCheckerRole(rec.role),
-            threadId: rec.threadId,
+            threadId: resolvedThreadId,
             clientRequestId,
             projectId,
             scannedItems: scan.scannedItems,
@@ -1727,6 +1937,7 @@ export async function cleanupRetainedChecker(
       checkoutDir: rec.checkoutDir,
       modelSelection: rec.modelSelection,
       shouldJournal: true,
+      forceDelete: forceDeleteProject,
       ...(options?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
       ...(options?.scheduleTimer ? { scheduleTimer: options.scheduleTimer } : {}),
     });
@@ -2432,6 +2643,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     : false;
   let attempt = 0;
   let lastAttemptCid: string | undefined;
+  const firstRoleByCid = new Map<string, RoleLockConfig>();
   return executeWithSlotFailover({
     runId: params.runId,
     stage: "checker",
@@ -2443,15 +2655,19 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     skipInitialValidation: params.skipPreDispatchValidation === true,
     rateLimitBackoffMs: params.rateLimitBackoffMs,
     sleep: params.sleep ? (ms) => params.sleep!(ms, params.signal) : undefined,
-    run: async ({ lock: effectiveLock, role: effectiveRole, epoch, reassigned, rateLimitRetry }) => {
+    run: async ({ lock: effectiveLock, role: effectiveRole, epoch, reassigned, rateLimitRetry, staleEpochRetry }) => {
       attempt += 1;
       const effectiveModel = toModelSelection(effectiveRole);
+      const effectiveRouteKey =
+        "resolvedRoute" in effectiveRole ? resolvedRouteKey(effectiveRole.resolvedRoute) : undefined;
       const isStalePrepared = (rec: CheckerRunRecord | undefined): boolean =>
         rec?.status === "prepared" &&
         !rec.threadId &&
         rec.launchDispatched !== true &&
         epoch > 0 &&
-        (!rec.modelSelection || !modelSelectionsEqual(rec.modelSelection, effectiveModel));
+        (!rec.modelSelection ||
+          !modelSelectionsEqual(rec.modelSelection, effectiveModel) ||
+          (rec.resolvedRoute !== undefined && resolvedRouteKey(rec.resolvedRoute) !== effectiveRouteKey));
       let attemptCid: string | undefined;
       if (attempt === 1) {
         const resumedEpochIsStale =
@@ -2481,20 +2697,35 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           const baseIsStalePrepared = isStalePrepared(initialReplayed?.checkers[baseCid]);
           attemptCid = baseIsStalePrepared ? `${baseCid}:e${epoch}` : params.clientRequestId;
         }
+      } else if (rateLimitRetry) {
+        attemptCid = lastAttemptCid;
       } else {
-        attemptCid = rateLimitRetry
-          ? lastAttemptCid
+        const prevCid = lastAttemptCid;
+        const prevRole = prevCid !== undefined ? firstRoleByCid.get(prevCid) : undefined;
+        const latestCheckers = replayJournalIfPresent(journalPath)?.checkers ?? {};
+        const preserveLaunchedSameRoute =
+          staleEpochRetry === true &&
+          prevCid !== undefined &&
+          prevRole !== undefined &&
+          roleAssignmentsEqual(prevRole, effectiveRole) &&
+          hasCompletedOrLaunchedBaseCid(latestCheckers, prevCid);
+        attemptCid = preserveLaunchedSameRoute
+          ? prevCid
           : epoch > 0
             ? `${baseCid}:e${epoch}`
             : params.clientRequestId;
       }
-      lastAttemptCid = attemptCid;
+      const effectiveAttemptCid = attemptCid ?? baseCid;
+      if (!firstRoleByCid.has(effectiveAttemptCid)) {
+        firstRoleByCid.set(effectiveAttemptCid, effectiveRole);
+      }
+      lastAttemptCid = effectiveAttemptCid;
       return runCheckerOnce({
         ...params,
         lock: effectiveLock,
         baseLock,
         clientRequestId: attemptCid,
-        expectedEpoch: reassigned ? epoch : params.expectedEpoch,
+        expectedEpoch: reassigned ? epoch : (params.expectedEpoch ?? epoch),
       });
     },
   });
@@ -2601,8 +2832,14 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
       allowedHistoricalModelSelections,
     );
     const recordedModelSelection = existing.modelSelection ?? pinnedModelSelection;
-    const recordedRoleConfig =
-      validSlotConfigs.find((cfg) => modelSelectionsEqual(toModelSelection(cfg), recordedModelSelection)) ?? roleConfig;
+    const recordedRoleConfig = resolveHistoricalRoleConfig({
+      existing,
+      validSlotConfigs,
+      replayedState,
+      slot: effectiveSlot,
+      baseLock,
+      fallback: roleConfig,
+    });
     if (existing.transcriptScanOk === false) {
       throw makeForbiddenErrorFromRecord(existing);
     }
@@ -2775,10 +3012,39 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
     const attemptModelSelection =
       existingAllowsHistoricalModel && existing?.modelSelection ? existing.modelSelection : pinnedModelSelection;
     const attemptRoleConfig =
-      (existingAllowsHistoricalModel && existing?.modelSelection
-        ? validSlotConfigs.find((cfg) => modelSelectionsEqual(toModelSelection(cfg), existing.modelSelection!))
-        : undefined) ?? roleConfig;
-    const attemptResolvedRoute = "resolvedRoute" in attemptRoleConfig ? attemptRoleConfig.resolvedRoute : undefined;
+      existingAllowsHistoricalModel && existing?.modelSelection
+        ? resolveHistoricalRoleConfig({
+            existing,
+            validSlotConfigs,
+            replayedState,
+            slot: effectiveSlot,
+            baseLock,
+            fallback: roleConfig,
+          })
+        : roleConfig;
+    const attemptResolvedRoute =
+      (existingAllowsHistoricalModel && existing?.resolvedRoute !== undefined ? existing.resolvedRoute : undefined) ??
+      ("resolvedRoute" in attemptRoleConfig ? attemptRoleConfig.resolvedRoute : undefined);
+    const currentDynamicEpoch = isDynamicLock(baseLock)
+      ? (params.expectedEpoch ?? (replayedState?.routing?.currentEpoch ?? 0))
+      : undefined;
+    const attemptAssignmentEpoch = isDynamicLock(baseLock)
+      ? existingAllowsHistoricalModel && existing?.assignmentEpoch !== undefined
+        ? existing.assignmentEpoch
+        : existingAllowsHistoricalModel && existing?.startedSeq !== undefined
+          ? (assignmentAtSeq(baseLock, replayedState, effectiveSlot, existing.startedSeq)?.epoch ?? currentDynamicEpoch)
+          : currentDynamicEpoch
+      : undefined;
+    const attemptV2 = "canonicalModel" in attemptRoleConfig ? attemptRoleConfig : undefined;
+    const attemptProvenance = {
+      ...(attemptAssignmentEpoch !== undefined ? { assignmentEpoch: attemptAssignmentEpoch } : {}),
+      family: (existingAllowsHistoricalModel && existing?.family) || attemptRoleConfig.family,
+      ...((existingAllowsHistoricalModel && existing?.canonicalModel) || attemptV2?.canonicalModel
+        ? { canonicalModel: (existingAllowsHistoricalModel && existing?.canonicalModel) || attemptV2?.canonicalModel }
+        : {}),
+      ...(attemptResolvedRoute !== undefined ? { resolvedRoute: attemptResolvedRoute } : {}),
+    };
+    let attemptDispatchPersisted = existing?.launchDispatched === true;
 
     let checkoutDir: string | undefined = existing?.checkoutDir;
     let projectId: string | undefined = existing?.projectId;
@@ -2830,6 +3096,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         modelSelection: attemptModelSelection,
         provider: attemptModelSelection.provider,
         model: attemptModelSelection.model,
+        ...attemptProvenance,
         attempt: attemptNumber,
         capKind: capErr.capKind,
         elapsedMs: capErr.elapsedMs,
@@ -2992,6 +3259,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           modelSelection: attemptModelSelection,
           provider: attemptModelSelection.provider,
           model: attemptModelSelection.model,
+          ...attemptProvenance,
         });
         preparedJournaled = true;
       }
@@ -3030,6 +3298,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           modelSelection: attemptModelSelection,
           provider: attemptModelSelection.provider,
           model: attemptModelSelection.model,
+          ...attemptProvenance,
           launchDispatched: false,
         });
         preparedJournaled = true;
@@ -3063,6 +3332,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           let dispatchStartMs = preLaunchRec?.waitStartedAtMs;
           let dispatchProgressMs = preLaunchRec?.lastProgressAtMs;
           let dispatchPersisted = dispatchStartMs !== undefined;
+          if (dispatchPersisted || preLaunchRec?.launchDispatched === true) attemptDispatchPersisted = true;
           let launchWallReject: ((err: Error) => void) | undefined;
           let cancelLaunchWallTimer: (() => void) | undefined;
           let launchWallArmed = false;
@@ -3116,11 +3386,13 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 modelSelection: attemptModelSelection,
                 provider: attemptModelSelection.provider,
                 model: attemptModelSelection.model,
+                ...attemptProvenance,
                 waitStartedAtMs: dispatchStartMs,
                 lastProgressAtMs: dispatchProgressMs,
                 launchDispatched: true,
               });
               dispatchPersisted = true;
+              attemptDispatchPersisted = true;
             }
             armLaunchWallTimer(dispatchStartMs!);
           };
@@ -3190,6 +3462,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             modelSelection: attemptModelSelection,
             provider: attemptModelSelection.provider,
             model: attemptModelSelection.model,
+            ...attemptProvenance,
             waitStartedAtMs: startedWaitMs,
             lastProgressAtMs: startedProgressMs,
           });
@@ -4060,6 +4333,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
               modelSelection: attemptModelSelection,
               provider: attemptModelSelection.provider,
               model: attemptModelSelection.model,
+              ...attemptProvenance,
               attempt: attemptNumber,
               repairAttempted: true,
               ...(repairMessage ? { repairMessage } : {}),
@@ -4189,13 +4463,13 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         modelSelection: attemptModelSelection,
         provider: attemptModelSelection.provider,
         model: attemptModelSelection.model,
+        ...attemptProvenance,
         ...(repairRequested ? { repairAttempted: true } : {}),
         output: validated,
       });
 
       if (isDynamicLock(lock)) {
         const curEpoch = replayJournalIfPresent(journalPath)?.routing?.currentEpoch ?? 0;
-        const v2 = "canonicalModel" in attemptRoleConfig ? attemptRoleConfig : undefined;
         appendJournalEvent(journalPath, {
           runId: params.runId,
           type: "attempt_accepted",
@@ -4204,17 +4478,17 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
           payload: omitUndefined({
             attemptId: clientRequestId,
             slot: effectiveSlot,
-            epoch: curEpoch,
+            epoch: attemptAssignmentEpoch ?? curEpoch,
             clientRequestId,
             threadId,
             baseHeadSha: effectiveBaseSha,
             candidateHeadSha: commitSha,
             acceptedRef: `refs/checkers/${effectiveSlot}`,
-            family: attemptRoleConfig.family,
+            family: attemptProvenance.family,
             provider: attemptRoleConfig.provider,
             model: attemptRoleConfig.model,
-            canonicalModel: v2?.canonicalModel,
-            resolvedRoute: v2?.resolvedRoute,
+            canonicalModel: attemptProvenance.canonicalModel,
+            resolvedRoute: attemptResolvedRoute,
           }),
         });
       }
@@ -4238,6 +4512,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
       primaryError = err;
       if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
         retainForResume = true;
+      } else if (err instanceof StaleEpochFenceError && !attemptDispatchPersisted) {
+        // Launch was never forwarded to T3; clean up the superseded attempt's temporary project/checkout now.
+        retainForResume = false;
       } else if (err instanceof CheckerAttemptNoOutputError) {
         preserveProjectOnFailure = true;
       }
@@ -4288,6 +4565,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             modelSelection: attemptModelSelection,
             provider: attemptModelSelection.provider,
             model: attemptModelSelection.model,
+            ...attemptProvenance,
             ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
             projectPreserved: true,
             error: errorMsg,

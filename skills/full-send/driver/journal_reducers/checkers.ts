@@ -7,7 +7,8 @@
  * mega-function.
  */
 
-import { omitUndefined, readBool, readEnum, readInt, readNumber, readString } from "../codec.ts";
+import { isRecord, omitUndefined, readBool, readEnum, readInt, readNumber, readString } from "../codec.ts";
+import type { ResolvedRouteValue } from "../lock.ts";
 import type {
   CheckerForbiddenToolViolation,
   CheckerJournalEventType,
@@ -37,6 +38,12 @@ const LIFECYCLE_STATUS: Record<CheckerLifecycleEventType, CheckerRunRecord["stat
 
 const nonEmpty = (val: string | undefined): string | undefined => (val && val.length > 0 ? val : undefined);
 
+function readResolvedRoute(raw: unknown): ResolvedRouteValue | undefined {
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
+  if (isRecord(raw)) return raw;
+  return undefined;
+}
+
 function extractCommonFields(
   prev: CheckerRunRecord | undefined,
   entry: { readonly seq: number; readonly transitionId: string },
@@ -63,6 +70,10 @@ function extractCommonFields(
       modelSelection,
       provider: nonEmpty(str("provider", modelSelection?.provider ?? prev?.provider)),
       model: nonEmpty(str("model", modelSelection?.model ?? prev?.model)),
+      assignmentEpoch: readInt(p.assignmentEpoch, 0) ?? prev?.assignmentEpoch,
+      family: nonEmpty(str("family", prev?.family)),
+      canonicalModel: nonEmpty(str("canonicalModel", prev?.canonicalModel)),
+      resolvedRoute: readResolvedRoute(p.resolvedRoute) ?? prev?.resolvedRoute,
       startedSeq: prev?.startedSeq ?? entry.seq,
     },
   };

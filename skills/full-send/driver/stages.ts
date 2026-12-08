@@ -75,7 +75,7 @@ import {
   requireSlotConfig,
   verifySlotFamily,
 } from "./lock.ts";
-import { reserveParallelDispatches } from "./routing.ts";
+import { reserveParallelDispatches, resolvedRouteKey } from "./routing.ts";
 import {
   type BuilderFindingResponse,
   blocksApproval,
@@ -930,6 +930,7 @@ export function assertReplayedKeyStageValid(
   params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock" | "baseLock"> & {
     readonly routing?: RoutingStateRecord;
     readonly checkers?: Readonly<Record<string, CheckerRunRecord>>;
+    readonly refactorScope?: ReadonlyArray<string>;
   },
 ): void {
   if (record.baseSha !== params.baseSha || record.requestSha256 !== params.expectedRequestSha256) {
@@ -944,6 +945,7 @@ export function assertReplayedKeyStageValid(
     writer: KeyWriterDecisionSummary,
     c: { readonly family: string; readonly provider: string; readonly model: string } | undefined,
   ): boolean => Boolean(c && writer.family === c.family && writer.provider === c.provider && writer.model === c.model);
+  const hasRefactorScope = Boolean(params.refactorScope && params.refactorScope.length > 0);
   const validateWriter = (
     writer: KeyWriterDecisionSummary,
     slot: "key_writer_a" | "key_writer_b",
@@ -956,8 +958,21 @@ export function assertReplayedKeyStageValid(
       baseCfg,
       ...(params.routing?.epochs ?? []).map((e) => e.assignments[slot]).filter((a): a is NonNullable<typeof a> => Boolean(a)),
     ];
-    if (writer.briefId === "refactor-part" && record.decision === "skipped_no_contract") {
-      return allSlotConfigs.some((c) => matchesConfig(writer, c));
+    if (
+      hasRefactorScope &&
+      writer.briefId === "refactor-part" &&
+      writer.briefSha256 === "refactor-part" &&
+      record.decision === "skipped_no_contract"
+    ) {
+      let cfgAtDecision = baseCfg;
+      let bestSeq = -1;
+      for (const e of params.routing?.epochs ?? []) {
+        if (e.recordedSeq <= record.decidedSeq && e.recordedSeq >= bestSeq && e.assignments[slot]) {
+          cfgAtDecision = e.assignments[slot]!;
+          bestSeq = e.recordedSeq;
+        }
+      }
+      return matchesConfig(writer, cfgAtDecision);
     }
     const acceptedAttempts = Object.values(params.checkers ?? {}).filter(
       (c) =>
@@ -976,13 +991,27 @@ export function assertReplayedKeyStageValid(
       if (attemptProvider !== writer.provider || attemptModel !== writer.model) {
         return false;
       }
-      const explicitEpoch = extractCheckerEpoch(attempt.clientRequestId);
-      if (explicitEpoch !== undefined) {
+      if (attempt.family !== undefined && attempt.family !== writer.family) {
+        return false;
+      }
+      const effectiveEpoch = attempt.assignmentEpoch ?? extractCheckerEpoch(attempt.clientRequestId);
+      if (effectiveEpoch !== undefined) {
+        if (effectiveEpoch > 0 && !(params.routing?.epochs ?? []).some((e) => e.epoch === effectiveEpoch)) {
+          return false;
+        }
         let epochCfg = baseCfg;
         for (const e of params.routing?.epochs ?? []) {
-          if (e.epoch <= explicitEpoch && e.assignments[slot]) {
+          if (e.epoch <= effectiveEpoch && e.assignments[slot]) {
             epochCfg = e.assignments[slot]!;
           }
+        }
+        if (
+          attempt.resolvedRoute !== undefined &&
+          "resolvedRoute" in epochCfg &&
+          epochCfg.resolvedRoute !== undefined &&
+          resolvedRouteKey(attempt.resolvedRoute) !== resolvedRouteKey(epochCfg.resolvedRoute)
+        ) {
+          return false;
         }
         return matchesConfig(writer, epochCfg);
       }
@@ -1120,11 +1149,13 @@ async function runOneKeyWriter(
   });
   const postState = replayJournalIfPresent(journalPath);
   const baseLock = params.baseLock ?? params.lock;
+  const completedChecker = postState?.checkers[checked.clientRequestId];
   const matchedAssignment = [
     ...(postState?.routing?.epochs ?? []).map((e) => e.assignments[role]),
     getSlotConfig(baseLock, role),
   ].find((a) => a && a.provider === checked.provider && a.model === checked.model);
   const resolvedFamily =
+    completedChecker?.family ??
     matchedAssignment?.family ??
     (postState ? effectiveAssignment(postState, role, baseLock)?.family : undefined) ??
     requireSlotConfig(baseLock, role).family;
@@ -1805,7 +1836,13 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   const replayed = replayJournalIfPresent(journalPath);
   if (replayed?.keyStage) {
-    assertReplayedKeyStageValid(replayed.keyStage, { ...params, baseLock: params.baseLock ?? params.lock, routing: replayed.routing, checkers: replayed.checkers });
+    assertReplayedKeyStageValid(replayed.keyStage, {
+      ...params,
+      baseLock: params.baseLock ?? params.lock,
+      routing: replayed.routing,
+      checkers: replayed.checkers,
+      refactorScope: replayed.splitParent?.refactorScope,
+    });
     return buildKeyStageResult(
       replayed.keyStage.decision,
       replayed.keyStage.baseSha,

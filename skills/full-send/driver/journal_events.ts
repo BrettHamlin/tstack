@@ -351,6 +351,10 @@ export interface CheckerBasePayload {
   readonly modelSelection?: ModelSelection;
   readonly provider?: string;
   readonly model?: string;
+  readonly assignmentEpoch?: number;
+  readonly family?: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
   readonly projectPreserved?: boolean;
 }
 

@@ -223,6 +223,35 @@ export const earlyStages: PipelineStage = {
         (r) => r.stage === "key" && !isTransientStopReason(r.stopReason),
       );
       const keyOwnerClarifications = keyReDecisionResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
+      // A harness checker kept for resume (wait timeout, approval stall, or lost launch reply) whose remote thread may still be live.
+      const keptHarnessCheckers = (): string[] =>
+        Object.values(replayJournal(runPaths.journalPath).state.checkers)
+          .filter(
+            (c) =>
+              c.clientRequestId.includes(":key:harness:") &&
+              (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
+              !c.cleanedUp,
+          )
+          .map((c) => c.clientRequestId);
+      const uncleanedHarnessCheckers = (): string[] =>
+        Object.values(replayJournal(runPaths.journalPath).state.checkers)
+          .filter(
+            (c) =>
+              c.clientRequestId.includes(":key:harness:") &&
+              (c.status === "started" ||
+                (c.status === "prepared" && (c.launchDispatched === true || Boolean(c.projectId || c.checkoutDir)))) &&
+              !c.cleanedUp,
+          )
+          .map((c) => c.clientRequestId);
+      const withKeptHarness = <T extends object>(extra: T): T & { pendingHarnessCheckers?: string[] } => {
+        const kept = keptHarnessCheckers();
+        return kept.length > 0 ? { ...extra, pendingHarnessCheckers: kept } : extra;
+      };
+      // Resumed with the harness turned off: nothing will reattach a kept harness checker, so stop, scan, and clean it up now
+      // (including before returning refactor_unverifiable for refactor children).
+      if (!harnessEnabled(opts.differentialHarness, env)) {
+        for (const cid of uncleanedHarnessCheckers()) await cleanupRetainedChecker(client, runPaths.journalPath, runId, cid);
+      }
       const refactorScope = replay.state.splitParent?.refactorScope;
       // A refactor part adds no behavior: no answer key, and the zero-difference harness is its only gate.
       if (refactorScope && !harnessEnabled(opts.differentialHarness, env)) {
@@ -240,24 +269,6 @@ export const earlyStages: PipelineStage = {
           decision: "skipped_no_contract", baseSha: replay.state.baseSha!, requestSha256: replay.state.requestSha256!,
           keyWriterA: skipped("key_writer_a"), keyWriterB: skipped("key_writer_b"), skipReason: REFACTOR_KEY_SKIP_REASON,
         });
-      }
-      // A harness checker kept for resume (wait timeout, approval stall, or lost launch reply) whose remote thread may still be live.
-      const keptHarnessCheckers = (): string[] =>
-        Object.values(replayJournal(runPaths.journalPath).state.checkers)
-          .filter(
-            (c) =>
-              c.clientRequestId.includes(":key:harness:") &&
-              (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
-              !c.cleanedUp,
-          )
-          .map((c) => c.clientRequestId);
-      const withKeptHarness = <T extends object>(extra: T): T & { pendingHarnessCheckers?: string[] } => {
-        const kept = keptHarnessCheckers();
-        return kept.length > 0 ? { ...extra, pendingHarnessCheckers: kept } : extra;
-      };
-      // Resumed with the harness turned off: nothing will reattach a kept harness checker, so stop and clean it up now.
-      if (!harnessEnabled(opts.differentialHarness, env)) {
-        for (const cid of keptHarnessCheckers()) await cleanupRetainedChecker(client, runPaths.journalPath, runId, cid);
       }
       // The harness lane reads only the request and base, never the locked key spec, so it runs beside the key lane.
       // Both lanes are drained before any stop or completion, so neither leaves a checker running behind it.
@@ -384,6 +395,7 @@ export const earlyStages: PipelineStage = {
           baseLock: baseLock ?? preflight.lock!,
           routing: replay.state.routing,
           checkers: replay.state.checkers,
+          refactorScope: replay.state.splitParent?.refactorScope,
         });
       } catch (invErr) {
         throw new PipelineInvariantError(invErr instanceof Error ? invErr.message : String(invErr));

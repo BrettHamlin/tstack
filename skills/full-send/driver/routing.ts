@@ -799,6 +799,7 @@ export async function executeWithSlotFailover<T>(params: {
     readonly epoch: number;
     readonly reassigned: boolean;
     readonly rateLimitRetry?: boolean;
+    readonly staleEpochRetry?: boolean;
   }) => Promise<T>;
 }): Promise<T> {
   if (!isDynamicLock(params.baseLock)) {
@@ -838,6 +839,7 @@ export async function executeWithSlotFailover<T>(params: {
   let failovers = 0;
   let rateLimitRetries = 0;
   let isRateLimitRetry = false;
+  let isStaleEpochRetry = false;
 
   while (true) {
     const state = replayJournalIfPresent(params.journalPath);
@@ -846,7 +848,14 @@ export async function executeWithSlotFailover<T>(params: {
     const v2 = "canonicalModel" in role ? role : undefined;
 
     try {
-      return await params.run({ lock: currentLock, role, epoch: currentEpoch, reassigned, rateLimitRetry: isRateLimitRetry });
+      return await params.run({
+        lock: currentLock,
+        role,
+        epoch: currentEpoch,
+        reassigned,
+        rateLimitRetry: isRateLimitRetry,
+        staleEpochRetry: isStaleEpochRetry,
+      });
     } catch (err) {
       if (err instanceof RouteFailoverStopError) throw err;
 
@@ -866,6 +875,7 @@ export async function executeWithSlotFailover<T>(params: {
         currentEpoch = refreshed.epoch;
         reassigned = true;
         isRateLimitRetry = false;
+        isStaleEpochRetry = true;
         continue;
       }
 
@@ -887,6 +897,7 @@ export async function executeWithSlotFailover<T>(params: {
         })).catch(() => {});
         await sleepFn(rateLimitBackoffMs * Math.pow(2, rateLimitRetries - 1));
         isRateLimitRetry = true;
+        isStaleEpochRetry = false;
         continue;
       }
 
@@ -970,6 +981,7 @@ export async function executeWithSlotFailover<T>(params: {
         currentEpoch = reassignedRes.epoch;
         reassigned = true;
         isRateLimitRetry = false;
+        isStaleEpochRetry = false;
       } catch (reassignErr) {
         if (reassignErr instanceof RouteFailoverStopError) {
           if (escalatedClass === "quota_exhausted" && reassignErr.stopReason !== "quota_exhausted_resumable") {

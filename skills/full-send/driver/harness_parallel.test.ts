@@ -195,8 +195,122 @@ test("the harness lane runs beside the key lane, is drained before a key-lane st
     ).rejects.toThrow("halt after key");
     const afterDisabled = replayJournal(init.runPaths.journalPath).state;
     expect(afterDisabled.checkers[expectedHarnessCid]?.cleanedUp).toBe(true);
+    expect(afterDisabled.checkers[expectedHarnessCid]?.transcriptScanned).toBe(true);
+    expect(afterDisabled.checkers[expectedHarnessCid]?.transcriptScanOk).toBe(true);
     const harnessProjectId = afterDisabled.checkers[expectedHarnessCid]?.projectId;
     expect(harnessProjectId).toBeDefined();
     expect(s.fake.deletedProjectIds).toContain(harnessProjectId!);
+  });
+
+  // Sol R4 Finding 5: disabling the harness after a lost launch reply must resolve the accepted T3 thread
+  // and scan its transcript before cleanup; a planted forbidden tool call must stop with checker_forbidden_tool
+  // instead of silently force-deleting the project and completing the key stage.
+  await withPipelineScenario(tmpDir, "harness-parallel-lost-reply-forbidden", {}, async (s) => {
+    let stallKeyWriterA = true;
+    s.fake.setOutputHandler((args) => {
+      const msg = String(args.message ?? "");
+      if (msg.includes("## Differential harness (hidden from the builder)")) return harnessOut;
+      return noContractKeyOut();
+    });
+    s.fake.injectFault("t3_thread_launch", {
+      kind: "drop_after_launch",
+      status: 502,
+      message: "dropped harness launch reply after forbidden tool thread accepted",
+      remaining: 1,
+      match: (args) => String(args.clientRequestId ?? "").includes(":key:harness:write:"),
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "stalled_on_approval",
+      pendingRequestCount: 1,
+      remaining: 10,
+      match: (_args, thread) =>
+        Boolean(stallKeyWriterA && thread?.clientRequestId?.includes(":key:key_writer_a:")),
+    });
+    const init = s.initRun({ requestBytes: Buffer.from("Lost harness launch reply with forbidden tool.\n", "utf8") });
+    const stopped = await s.run({ differentialHarness: true });
+    const expectedHarnessCid = `fullsend:${init.runId}:key:harness:write:${s.baseSha}`;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.checkers[expectedHarnessCid]?.status).toBe("prepared");
+    expect(stopped.checkers[expectedHarnessCid]?.launchDispatched).toBe(true);
+    expect(stopped.checkers[expectedHarnessCid]?.threadId).toBeUndefined();
+
+    // Plant a forbidden tool call on the accepted harness thread on T3.
+    const acceptedHarnessThread = s.fake.launchedThreads.find((t) => t.clientRequestId === expectedHarnessCid);
+    expect(acceptedHarnessThread).toBeDefined();
+    s.fake.appendActivityItem(acceptedHarnessThread!.threadId, {
+      type: "mcp_tool_call",
+      toolName: "pull_request_merge",
+      status: "completed",
+      text: "",
+    });
+
+    const stopSeq = stopped.runStopped!.stoppedSeq;
+    appendJournalEvent(init.runPaths.journalPath, {
+      runId: init.runId,
+      type: "stop_resumed",
+      stage: "key",
+      transitionId: `${init.runId}:stop-resumed:${stopSeq}`,
+      payload: { stopSeq, stopReason: "stalled_on_approval" },
+    });
+    stallKeyWriterA = false;
+    const keyThreadA = s.fake.launchedThreads.find((t) => t.clientRequestId?.includes(":key:key_writer_a:"));
+    if (keyThreadA) s.fake.setThreadState(keyThreadA.threadId, { status: "completed", pendingRequestCount: 0 });
+
+    const forbiddenStop = await s.run({ differentialHarness: false });
+    expect(forbiddenStop.status).toBe("stopped");
+    expect(forbiddenStop.runStopped?.stopReason).toBe("checker_forbidden_tool");
+    expect(forbiddenStop.completedStages).not.toContain("key");
+    const scannedRec = replayJournal(init.runPaths.journalPath).state.checkers[expectedHarnessCid];
+    expect(scannedRec?.transcriptScanned).toBe(true);
+    expect(scannedRec?.transcriptScanOk).toBe(false);
+    expect(scannedRec?.forbiddenToolViolations?.map((v) => v.toolName)).toContain("pull_request_merge");
+  });
+
+  // Sol R4 Finding 6: a refactor child resumed with the harness disabled must scan and clean up its
+  // retained harness checker before returning refactor_unverifiable (leaving no registered harness project).
+  await withPipelineScenario(tmpDir, "harness-parallel-refactor-child-cleanup", {}, async (s) => {
+    s.fake.setOutputHandler((args) => {
+      const msg = String(args.message ?? "");
+      if (msg.includes("## Differential harness (hidden from the builder)")) return harnessOut;
+      return noContractKeyOut();
+    });
+    s.fake.injectFault("t3_thread_wait", {
+      kind: "stalled_on_approval",
+      pendingRequestCount: 1,
+      remaining: 10,
+      match: (_args, thread) => Boolean(thread?.clientRequestId?.includes(":key:harness:write:")),
+    });
+    const init = s.initRun({
+      requestBytes: Buffer.from("Behavior-preserving refactor of app.ts.\n", "utf8"),
+      splitParent: { runId: "parent-refactor", partId: "part-1", refactorScope: ["app.ts"] },
+    });
+    const stopped = await s.run({ differentialHarness: true });
+    const expectedHarnessCid = `fullsend:${init.runId}:key:harness:write:${s.baseSha}`;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+    const retainedProjId = stopped.checkers[expectedHarnessCid]?.projectId;
+    expect(retainedProjId).toBeDefined();
+    expect(s.fake.projects.has(retainedProjId!)).toBe(true);
+
+    const stopSeq = stopped.runStopped!.stoppedSeq;
+    appendJournalEvent(init.runPaths.journalPath, {
+      runId: init.runId,
+      type: "stop_resumed",
+      stage: "key",
+      transitionId: `${init.runId}:stop-resumed:${stopSeq}`,
+      payload: { stopSeq, stopReason: "stalled_on_approval" },
+    });
+    const harnessThread = s.fake.launchedThreads.find((t) => t.clientRequestId === expectedHarnessCid);
+    if (harnessThread) s.fake.setThreadState(harnessThread.threadId, { status: "completed", pendingRequestCount: 0 });
+
+    const unverifiable = await s.run({ differentialHarness: false });
+    expect(unverifiable.status).toBe("stopped");
+    expect(unverifiable.runStopped?.stopReason).toBe("refactor_unverifiable");
+    const afterCleanup = replayJournal(init.runPaths.journalPath).state.checkers[expectedHarnessCid];
+    expect(afterCleanup?.cleanedUp).toBe(true);
+    expect(afterCleanup?.transcriptScanned).toBe(true);
+    expect(afterCleanup?.transcriptScanOk).toBe(true);
+    expect(s.fake.projects.has(retainedProjId!)).toBe(false);
+    expect(s.fake.deletedProjectIds).toContain(retainedProjId!);
   });
 }, 60_000);
