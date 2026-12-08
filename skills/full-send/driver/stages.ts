@@ -922,7 +922,7 @@ function buildKeyStageResult(
 }
 
 function extractCheckerEpoch(clientRequestId: string): number | undefined {
-  const m = /:e(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(clientRequestId);
+  const m = /:e(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2))*$/u.exec(clientRequestId);
   return m ? Number(m[1]) : undefined;
 }
 
@@ -1000,13 +1000,14 @@ export function assertReplayedKeyStageValid(
       }
       return matchesConfig(writer, cfgAtDecision);
     }
+    const attemptLaunchSeq = (c: CheckerRunRecord): number => c.launchDispatchedSeq ?? c.startedSeq;
     const acceptedAttempts = Object.values(params.checkers ?? {}).filter(
       (c) =>
         c.role === slot &&
         isKeySpecAttemptCid(c.clientRequestId, slot) &&
         c.status === "completed" &&
         c.transcriptScanOk !== false &&
-        c.startedSeq < record.decidedSeq &&
+        attemptLaunchSeq(c) < record.decidedSeq &&
         c.completedSeq !== undefined &&
         c.completedSeq < record.decidedSeq &&
         c.briefId === writer.briefId &&
@@ -1016,6 +1017,7 @@ export function assertReplayedKeyStageValid(
         (c.requestSha256 === undefined || c.requestSha256 === record.requestSha256),
     );
     return acceptedAttempts.some((attempt) => {
+      const launchSeq = attemptLaunchSeq(attempt);
       const attemptProvider = attempt.modelSelection?.provider ?? attempt.provider;
       const attemptModel = attempt.modelSelection?.model ?? attempt.model;
       if (attemptProvider !== writer.provider || attemptModel !== writer.model) {
@@ -1030,7 +1032,7 @@ export function assertReplayedKeyStageValid(
           const epochEntry = (params.routing?.epochs ?? []).find((e) => e.epoch === launchEpoch);
           if (
             !epochEntry ||
-            epochEntry.recordedSeq > attempt.startedSeq ||
+            epochEntry.recordedSeq > launchSeq ||
             epochEntry.recordedSeq >= record.decidedSeq
           ) {
             return false;
@@ -1039,7 +1041,7 @@ export function assertReplayedKeyStageValid(
         let epochCfg: RoleLockConfig = baseCfg;
         let bestEpoch = 0;
         for (const e of params.routing?.epochs ?? []) {
-          if (e.recordedSeq > attempt.startedSeq || e.recordedSeq >= record.decidedSeq) {
+          if (e.recordedSeq > launchSeq || e.recordedSeq >= record.decidedSeq) {
             continue;
           }
           if (e.epoch > launchEpoch && e.assignments[slot]) {
@@ -1076,7 +1078,7 @@ export function assertReplayedKeyStageValid(
         return false;
       }
       for (const e of params.routing?.epochs ?? []) {
-        if (e.recordedSeq <= attempt.startedSeq && e.recordedSeq < record.decidedSeq && e.assignments[slot]) {
+        if (e.recordedSeq <= launchSeq && e.recordedSeq < record.decidedSeq && e.assignments[slot]) {
           return false;
         }
       }

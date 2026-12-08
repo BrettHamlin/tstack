@@ -693,8 +693,9 @@ function resolveHistoricalRoleConfig(params: {
     const exactRouteMatch = validSlotConfigs.find((cfg) => matchesExisting(cfg, true));
     if (exactRouteMatch) return exactRouteMatch;
   }
-  if (existing.startedSeq !== undefined) {
-    const seqMatch = assignmentAtSeq(baseLock, replayedState, slot, existing.startedSeq);
+  const effectiveLaunchSeq = existing.launchDispatchedSeq ?? existing.startedSeq;
+  if (effectiveLaunchSeq !== undefined) {
+    const seqMatch = assignmentAtSeq(baseLock, replayedState, slot, effectiveLaunchSeq);
     if (seqMatch && matchesExisting(seqMatch.config, false)) {
       return seqMatch.config;
     }
@@ -702,8 +703,30 @@ function resolveHistoricalRoleConfig(params: {
   return validSlotConfigs.find((cfg) => matchesExisting(cfg, false)) ?? fallback;
 }
 
-function isRetiredPreparedChecker(rec: CheckerRunRecord | undefined): boolean {
-  return rec?.status === "prepared" && rec.cleanedUp === true && !rec.threadId && rec.transcriptScanOk !== false;
+const CHECKER_ATTEMPT_SUFFIX_RE = /^(?::(?:retry-\d+|resumed-\d+|cap-retry-2))*$/u;
+const CHECKER_EPOCH_SUFFIX_RE = /^(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2))*$/u;
+
+function matchesCheckerParentCid(cid: string, parentCid: string): boolean {
+  return cid.startsWith(parentCid) && CHECKER_ATTEMPT_SUFFIX_RE.test(cid.slice(parentCid.length));
+}
+
+function isRetiredCleanedUpChecker(rec: CheckerRunRecord | undefined): boolean {
+  return (
+    (rec?.status === "prepared" || rec?.status === "started") &&
+    rec.cleanedUp === true &&
+    rec.transcriptScanOk !== false
+  );
+}
+
+function allocateUnretiredCid(
+  checkers: Readonly<Record<string, CheckerRunRecord>> | undefined,
+  cid: string,
+): string {
+  if (!checkers || !isRetiredCleanedUpChecker(checkers[cid])) return cid;
+  for (let n = 1; ; n += 1) {
+    const candidate = `${cid}:retry-${n}`;
+    if (!isRetiredCleanedUpChecker(checkers[candidate])) return candidate;
+  }
 }
 
 function findResumableEpochCid(
@@ -715,7 +738,7 @@ function findResumableEpochCid(
   for (const [cid, rec] of Object.entries(checkers)) {
     if (!cid.startsWith(prefix)) continue;
     const rest = cid.slice(prefix.length);
-    const m = /^(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(rest);
+    const m = CHECKER_EPOCH_SUFFIX_RE.exec(rest);
     if (!m) continue;
     const epoch = Number(m[1]);
     const list = byEpoch.get(epoch);
@@ -731,7 +754,7 @@ function findResumableEpochCid(
     }
   }
   for (const epoch of epochsDesc) {
-    const recs = byEpoch.get(epoch)!.filter((r) => r.status !== "failed" && !isRetiredPreparedChecker(r));
+    const recs = byEpoch.get(epoch)!.filter((r) => r.status !== "failed" && !isRetiredCleanedUpChecker(r));
     if (recs.length > 0) {
       const isCompletedOrLaunched = recs.some(
         (r) => r.status === "started" || Boolean(r.threadId) || r.launchDispatched === true,
@@ -747,14 +770,10 @@ function hasCompletedOrLaunchedBaseCid(
   baseCid: string,
 ): boolean {
   for (const [cid, rec] of Object.entries(checkers)) {
-    if (
-      cid !== baseCid &&
-      !cid.startsWith(`${baseCid}:resumed-`) &&
-      cid !== `${baseCid}:cap-retry-2`
-    ) {
+    if (!matchesCheckerParentCid(cid, baseCid)) {
       continue;
     }
-    if (isRetiredPreparedChecker(rec)) {
+    if (isRetiredCleanedUpChecker(rec)) {
       continue;
     }
     if (
@@ -1802,7 +1821,7 @@ async function resolveRetainedCheckerThread(
   const expectedTitle = formatExpectedCheckerTitle(
     asCheckerRole(rec.role),
     rec.briefId,
-    clientRequestId.endsWith(":cap-retry-2") ? 2 : 1,
+    /(?:^|:)cap-retry-2(?::retry-\d+)?$/u.test(clientRequestId) ? 2 : 1,
   );
   const cidMatches = listedThreads.filter((t) => t.clientRequestId === clientRequestId);
   let matched: T3ListedThread | undefined = cidMatches.length === 1 ? cidMatches[0] : undefined;
@@ -1971,6 +1990,8 @@ export async function cleanupRetainedChecker(
   if (!rec.modelSelection) return;
   let forbiddenErr: CheckerForbiddenToolError | undefined =
     rec.transcriptScanOk === false ? makeForbiddenErrorFromRecord(rec) : undefined;
+  let resolvedProjectId: string | undefined = rec.projectId;
+  let forceDeleteProject = rec.projectPreserved !== true;
   try {
     const projectId =
       rec.projectId ??
@@ -1984,24 +2005,67 @@ export async function cleanupRetainedChecker(
               )
             : findProjectByWorkspaceRoot(client, rec.checkoutDir))) ?? undefined
         : undefined);
+    resolvedProjectId = projectId;
     let resolvedThreadId: string | undefined = rec.threadId;
     let resolvedThreadRunId: string | undefined = rec.threadRunId;
-    let forceDeleteProject = rec.projectPreserved !== true;
 
     // Resolve any positively-identified accepted thread in the dedicated temporary project before deletion when
-    // threadId is missing (e.g. lost launch reply with launchDispatched: true), preserving the project (forceDelete: false)
-    // whenever no positively-identified thread is found or thread coverage is uncertain.
+    // threadId is missing (e.g. lost launch reply with launchDispatched: true). Because t3_thread_list omits
+    // archived threads, any listing-recovered checker must persist projectPreserved: true BEFORE scanning and
+    // use forceDelete: false so neither this run nor a post-crash resume can force-delete an archived thread.
     if (!resolvedThreadId && projectId) {
       const resolved = await resolveRetainedCheckerThread(client, rec, clientRequestId, projectId, options);
       if (!resolved.projectAlreadyGone) {
-        if (resolved.listedThreads.length === 0) {
-          // Refuse forced deletion if T3 secretly holds an archived/hidden thread omitted from t3_thread_list.
-          forceDeleteProject = false;
-        } else {
+        forceDeleteProject = false;
+        if (resolved.listedThreads.length > 0) {
           resolvedThreadId = resolved.threadId;
           resolvedThreadRunId = resolved.threadRunId ?? resolvedThreadRunId;
-          if (resolved.hasUnverifiedOtherThread || resolved.readCoverageUncertain) {
-            forceDeleteProject = false;
+        }
+        if (resolvedThreadId && rec.projectPreserved !== true) {
+          if (rec.status === "prepared") {
+            appendNextCheckerJournal(journalPath, runId, "checker_started", clientRequestId, {
+              role: rec.role,
+              briefId: rec.briefId,
+              briefSha256: rec.briefSha256,
+              requestSha256: rec.requestSha256 ?? "",
+              baseSha: rec.baseSha ?? rec.commitSha,
+              commitSha: rec.commitSha,
+              clientRequestId,
+              projectId,
+              ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
+              threadId: resolvedThreadId,
+              ...(resolvedThreadRunId ? { threadRunId: resolvedThreadRunId } : {}),
+              modelSelection: rec.modelSelection,
+              provider: rec.modelSelection.provider,
+              model: rec.modelSelection.model,
+              ...(rec.assignmentEpoch !== undefined ? { assignmentEpoch: rec.assignmentEpoch } : {}),
+              ...(rec.family ? { family: rec.family } : {}),
+              ...(rec.canonicalModel ? { canonicalModel: rec.canonicalModel } : {}),
+              ...(rec.resolvedRoute !== undefined ? { resolvedRoute: rec.resolvedRoute } : {}),
+              projectPreserved: true,
+              ...(rec.waitStartedAtMs !== undefined ? { waitStartedAtMs: rec.waitStartedAtMs } : {}),
+              ...(rec.lastProgressAtMs !== undefined ? { lastProgressAtMs: rec.lastProgressAtMs } : {}),
+            });
+          } else {
+            appendNextCheckerJournal(journalPath, runId, "checker_cleanup_deferred", clientRequestId, {
+              role: rec.role,
+              briefId: rec.briefId,
+              briefSha256: rec.briefSha256,
+              requestSha256: rec.requestSha256 ?? "",
+              baseSha: rec.baseSha ?? rec.commitSha,
+              commitSha: rec.commitSha,
+              clientRequestId,
+              projectId,
+              ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
+              threadId: resolvedThreadId,
+              ...(resolvedThreadRunId ? { threadRunId: resolvedThreadRunId } : {}),
+              modelSelection: rec.modelSelection,
+              provider: rec.modelSelection.provider,
+              model: rec.modelSelection.model,
+              ...(rec.launchDispatched !== undefined ? { launchDispatched: rec.launchDispatched } : {}),
+              projectPreserved: true,
+              error: `Recovered retained checker thread '${resolvedThreadId}' via t3_thread_list; preserving project against forced deletion.`,
+            });
           }
         }
       }
@@ -2081,7 +2145,18 @@ export async function cleanupRetainedChecker(
     });
   } catch (err) {
     if (err instanceof CheckerForbiddenToolError) throw err;
-    recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err);
+    recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err, {
+      role: rec.role,
+      briefId: rec.briefId,
+      briefSha256: rec.briefSha256,
+      requestSha256: rec.requestSha256 ?? "",
+      baseSha: rec.baseSha ?? rec.commitSha,
+      commitSha: rec.commitSha,
+      projectId: resolvedProjectId,
+      checkoutDir: rec.checkoutDir,
+      modelSelection: rec.modelSelection,
+      ...(forceDeleteProject ? {} : { projectPreserved: true }),
+    });
     if (forbiddenErr) throw forbiddenErr;
     throw err;
   }
@@ -2815,7 +2890,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       ): Array<[string, CheckerRunRecord]> =>
         Object.entries(checkers).filter(
           ([cid, rec]) =>
-            (cid === parentCid || cid.startsWith(`${parentCid}:resumed-`) || cid === `${parentCid}:cap-retry-2`) &&
+            matchesCheckerParentCid(cid, parentCid) &&
             rec.status === "prepared" &&
             !rec.threadId &&
             !rec.cleanedUp,
@@ -2859,9 +2934,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             (initialReplayed
               ? Object.entries(initialReplayed.checkers).some(
                   ([cid, rec]) =>
-                    (cid === resumedEpoch.cid ||
-                      cid.startsWith(`${resumedEpoch.cid}:resumed-`) ||
-                      cid === `${resumedEpoch.cid}:cap-retry-2`) &&
+                    matchesCheckerParentCid(cid, resumedEpoch.cid) &&
                     rec.status !== "failed" &&
                     isStalePrepared(rec),
                 )
@@ -2877,23 +2950,20 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           attemptCid = `${baseCid}:e${epoch}`;
         } else {
           const baseIsStalePrepared = isStalePrepared(initialReplayed?.checkers[baseCid]);
-          const hasRetiredPreparedForSlot =
+          const hasRetiredCleanedUpForSlot =
             initialReplayed !== undefined &&
             Object.entries(initialReplayed.checkers).some(([cid, rec]) => {
-              if (!isRetiredPreparedChecker(rec)) return false;
-              if (cid === baseCid || cid.startsWith(`${baseCid}:resumed-`) || cid === `${baseCid}:cap-retry-2`) {
+              if (!isRetiredCleanedUpChecker(rec)) return false;
+              if (matchesCheckerParentCid(cid, baseCid)) {
                 return true;
               }
               if (cid.startsWith(`${baseCid}:e`)) {
-                const m = /^(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(
-                  cid.slice(`${baseCid}:e`.length),
-                );
-                return Boolean(m && Number(m[1]) !== epoch);
+                return CHECKER_EPOCH_SUFFIX_RE.test(cid.slice(`${baseCid}:e`.length));
               }
               return false;
             });
           attemptCid =
-            baseIsStalePrepared || (epoch > 0 && hasRetiredPreparedForSlot)
+            baseIsStalePrepared || (epoch > 0 && hasRetiredCleanedUpForSlot)
               ? `${baseCid}:e${epoch}`
               : params.clientRequestId;
         }
@@ -2913,12 +2983,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           for (const [cid, rec] of Object.entries(initialReplayed.checkers)) {
             if (rec.status !== "prepared" || rec.threadId || rec.cleanedUp) continue;
             let parentCid: string | undefined;
-            if (cid === baseCid || cid.startsWith(`${baseCid}:resumed-`) || cid === `${baseCid}:cap-retry-2`) {
+            if (matchesCheckerParentCid(cid, baseCid)) {
               parentCid = baseCid;
             } else if (cid.startsWith(`${baseCid}:e`)) {
-              const m = /^(\d+)(?:$|:resumed-\d+(?::cap-retry-2)?$|:cap-retry-2$)/u.exec(
-                cid.slice(`${baseCid}:e`.length),
-              );
+              const m = CHECKER_EPOCH_SUFFIX_RE.exec(cid.slice(`${baseCid}:e`.length));
               if (m) parentCid = `${baseCid}:e${m[1]}`;
             }
             if (parentCid && parentCid !== initialEffectiveCid) {
@@ -3039,7 +3107,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   }
 
   const workRoot = params.workRoot ?? join(params.runDir, "checkouts");
-  const baseClientRequestId =
+  const rawBaseClientRequestId =
     params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${role}:${brief.briefId}`;
 
   // Verify brief integrity and extract bound commit SHAs BEFORE creating any clone, project, or thread.
@@ -3066,6 +3134,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   }
 
   const replayedState = replayJournalIfPresent(journalPath);
+  const baseClientRequestId = allocateUnretiredCid(replayedState?.checkers, rawBaseClientRequestId);
   const baseLock = params.baseLock ?? lock;
   const validSlotConfigs = collectValidSlotConfigsForLock(baseLock, effectiveSlot, replayedState, roleConfig);
   const allowedHistoricalModelSelections = validSlotConfigs.map(toModelSelection);
@@ -3216,16 +3285,13 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   const reconcileAllCappedForBaseCid = async (): Promise<void> => {
     const cur = replayJournalIfPresent(journalPath);
     if (!cur) return;
-    for (let c = 0; c <= matchingCycleResumptions.length; c += 1) {
-      const pfx = cyclePrefixFor(c);
-      for (const candidateCid of [pfx, `${pfx}:cap-retry-2`]) {
-        const rec = cur.checkers[candidateCid];
-        if (rec?.status === "capped" && (!rec.interrupted || !rec.cleanedUp)) {
-          await reconcileCappedChecker(client, journalPath, params.runId, candidateCid, params.scheduleTimer, {
-            now: params.now,
-            sleep: params.sleep,
-          });
-        }
+    for (const [candidateCid, rec] of Object.entries(cur.checkers)) {
+      if (!matchesCheckerParentCid(candidateCid, rawBaseClientRequestId)) continue;
+      if (rec.status === "capped" && (!rec.interrupted || !rec.cleanedUp)) {
+        await reconcileCappedChecker(client, journalPath, params.runId, candidateCid, params.scheduleTimer, {
+          now: params.now,
+          sleep: params.sleep,
+        });
       }
     }
   };
@@ -3233,17 +3299,18 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway/no-output stop),
   // reconciling any outstanding capped attempts (e.g., transient delete failure on attempt 1) before returning cached output.
   if (replayedState) {
-    for (let c = 0; c <= matchingCycleResumptions.length; c += 1) {
-      const prefix = cyclePrefixFor(c);
-      for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
-        const rec = replayedState.checkers[candidateCid];
-        if (rec?.transcriptScanOk === false) {
-          throw makeForbiddenErrorFromRecord(rec);
-        }
-        if (rec?.status === "completed") {
-          return returnCachedCompleted(candidateCid, rec);
-        }
+    let cachedCompleted: { readonly cid: string; readonly rec: CheckerRunRecord } | undefined;
+    for (const [candidateCid, rec] of Object.entries(replayedState.checkers)) {
+      if (!matchesCheckerParentCid(candidateCid, rawBaseClientRequestId)) continue;
+      if (rec.transcriptScanOk === false) {
+        throw makeForbiddenErrorFromRecord(rec);
       }
+      if (rec.status === "completed" && !cachedCompleted) {
+        cachedCompleted = { cid: candidateCid, rec };
+      }
+    }
+    if (cachedCompleted) {
+      return returnCachedCompleted(cachedCompleted.cid, cachedCompleted.rec);
     }
   }
 
@@ -3310,11 +3377,12 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
     const currentDynamicEpoch = isDynamicLock(baseLock)
       ? (params.expectedEpoch ?? (replayedState?.routing?.currentEpoch ?? 0))
       : undefined;
+    const existingLaunchSeq = existing?.launchDispatchedSeq ?? existing?.startedSeq;
     const attemptAssignmentEpoch = isDynamicLock(baseLock)
       ? existingAllowsHistoricalModel && existing?.assignmentEpoch !== undefined
         ? existing.assignmentEpoch
-        : existingAllowsHistoricalModel && existing?.startedSeq !== undefined
-          ? (assignmentAtSeq(baseLock, replayedState, effectiveSlot, existing.startedSeq)?.epoch ?? currentDynamicEpoch)
+        : existingAllowsHistoricalModel && existingLaunchSeq !== undefined
+          ? (assignmentAtSeq(baseLock, replayedState, effectiveSlot, existingLaunchSeq)?.epoch ?? currentDynamicEpoch)
           : currentDynamicEpoch
       : undefined;
     const attemptV2 = "canonicalModel" in attemptRoleConfig ? attemptRoleConfig : undefined;
@@ -4962,8 +5030,10 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   if (replayedState) {
     while (true) {
       const pfx = cyclePrefixFor(activeCycle);
-      const r1 = replayedState.checkers[pfx];
-      const r2 = replayedState.checkers[`${pfx}:cap-retry-2`];
+      const pfx1 = allocateUnretiredCid(replayedState.checkers, pfx);
+      const pfx2 = allocateUnretiredCid(replayedState.checkers, `${pfx}:cap-retry-2`);
+      const r1 = replayedState.checkers[pfx1];
+      const r2 = replayedState.checkers[pfx2];
       const expectedStopReason = r2?.status === "no_output" ? "checker_no_output" : "checker_runaway";
       const authorizedForCycle = matchingCycleResumptions.some(
         (res) =>
@@ -4976,17 +5046,18 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         authorizedForCycle &&
         activeCycle < matchingCycleResumptions.length
       ) {
-        assertCappedAttemptStopped(pfx);
-        assertCappedAttemptStopped(`${pfx}:cap-retry-2`);
+        assertCappedAttemptStopped(pfx1);
+        assertCappedAttemptStopped(pfx2);
         activeCycle += 1;
       } else {
         break;
       }
     }
   }
+  const latestForAttempts = replayJournalIfPresent(journalPath)?.checkers;
   const cyclePrefix = cyclePrefixFor(activeCycle);
-  const attempt1Cid = cyclePrefix;
-  const attempt2Cid = `${cyclePrefix}:cap-retry-2`;
+  const attempt1Cid = allocateUnretiredCid(latestForAttempts, cyclePrefix);
+  const attempt2Cid = allocateUnretiredCid(latestForAttempts, `${cyclePrefix}:cap-retry-2`);
 
   type FirstAttemptFailure =
     | { readonly kind: "capped"; readonly capKind: CheckerCapKind; readonly threadId: string; readonly capMs: number; readonly elapsedMs: number }

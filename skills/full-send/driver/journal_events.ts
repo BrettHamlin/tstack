@@ -457,6 +457,7 @@ export interface CheckerRunRecord extends CheckerBasePayload {
   readonly status: "prepared" | "started" | "completed" | "failed" | "capped" | "no_output";
   readonly cleanedUp: boolean;
   readonly startedSeq: number;
+  readonly launchDispatchedSeq?: number;
   readonly completedSeq?: number;
   readonly output?: unknown;
   readonly error?: string;

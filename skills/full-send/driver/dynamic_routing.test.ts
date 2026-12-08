@@ -1340,8 +1340,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         const acceptedDeletes = fakeResume.calls.filter(
           (c) => c.toolName === "t3_project_delete" && c.args.projectId === rlSameSlotAcceptedRec!.projectId,
         );
-        expect(acceptedDeletes.length).toBeGreaterThan(0);
-        expect(acceptedDeletes.every((c) => c.args.force === false)).toBe(true);
+        expect(acceptedDeletes).toHaveLength(1);
+        expect(acceptedDeletes[0]!.args.force).toBe(false);
 
         // Sol R5 Finding 1b: T3 rejects launch with 429 (no thread created), then the SAME slot's route changes
         // during backoff (epoch 8 -> epoch 9). Reconcile must clean up the original prepared project before
@@ -1510,7 +1510,11 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           },
         });
         expect(unrelatedInjected).toBe(true);
-        expect(unrelatedBystanderThreadId.length).toBeGreaterThan(0);
+        const unrelatedBystanderLaunch = fakeResume.launchedThreads.find(
+          (t) => t.clientRequestId === `unrelated-bystander-${runId}`,
+        );
+        expect(unrelatedBystanderLaunch).toBeDefined();
+        expect(unrelatedBystanderThreadId).toBe(unrelatedBystanderLaunch!.threadId);
         expect(rlUnrelatedRes.clientRequestId).toBe(rlSameSlotUnrelatedCid);
         expect(rlUnrelatedRes.reattached).toBe(true);
         expect(rlUnrelatedRes.model).toBe("qwen-3-coder");
@@ -1528,8 +1532,8 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         const unrelatedDeletes = fakeResume.calls.filter(
           (c) => c.toolName === "t3_project_delete" && c.args.projectId === unrelatedRec!.projectId,
         );
-        expect(unrelatedDeletes.length).toBeGreaterThan(0);
-        expect(unrelatedDeletes.every((c) => c.args.force === false)).toBe(true);
+        expect(unrelatedDeletes).toHaveLength(1);
+        expect(unrelatedDeletes[0]!.args.force).toBe(false);
         // Unarchive the bystander to verify it survived intact inside the preserved project.
         fakeResume.setThreadState(unrelatedBystanderThreadId, { archived: false });
         const listedAfterUnrelated = (await resumeClient.callTool("t3_thread_list", {
@@ -1563,11 +1567,11 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(drainLaunchCids()).toEqual([]);
         expect(drainLaunchedThreadCids()).toEqual([]);
         expect(fakeResume.projects.has(unrelatedRec!.projectId!)).toBe(true);
-        expect(
-          fakeResume.calls.filter(
-            (c) => c.toolName === "t3_project_delete" && c.args.projectId === unrelatedRec!.projectId && c.args.force === true,
-          ),
-        ).toHaveLength(0);
+        const unrelatedDeletesAfterCached = fakeResume.calls.filter(
+          (c) => c.toolName === "t3_project_delete" && c.args.projectId === unrelatedRec!.projectId,
+        );
+        expect(unrelatedDeletesAfterCached).toHaveLength(2);
+        expect(unrelatedDeletesAfterCached.map((c) => c.args.force)).toEqual([false, false]);
 
         // Sol R6 Blocker 2: When an accepted 429 launch is hidden from t3_thread_list and non-forced project
         // deletion fails (checker_cleanup_deferred), launchDispatched must be preserved across replay and resume
@@ -1639,15 +1643,21 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           hiddenErr1 = err;
         }
         expect(hiddenArchivedSetup).toBe(true);
-        expect(hiddenErr1).toBeInstanceOf(Error);
-        expect(String(hiddenErr1)).toMatch(/not empty/u);
         const hiddenRecAfterRun1 = replayJournal(runPaths.journalPath).state.checkers[rlHiddenArchivedCid];
         expect(hiddenRecAfterRun1?.status).toBe("prepared");
         expect(hiddenRecAfterRun1?.cleanedUp).toBe(false);
         expect(hiddenRecAfterRun1?.launchDispatched).toBe(true);
         expect(hiddenRecAfterRun1?.projectPreserved).toBe(true);
         expect(hiddenRecAfterRun1?.projectId).toBeDefined();
+        const expectedHiddenDeleteRefusal = `MCP tool t3_project_delete failed: Project '${hiddenRecAfterRun1!.projectId!}' is not empty (1 thread(s) including archived); pass force=true to delete.`;
+        expect(hiddenErr1).toBeInstanceOf(Error);
+        expect((hiddenErr1 as Error).message).toBe(expectedHiddenDeleteRefusal);
         expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
+        const hiddenDeletesAfterRun1 = fakeResume.calls.filter(
+          (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId,
+        );
+        expect(hiddenDeletesAfterRun1).toHaveLength(1);
+        expect(hiddenDeletesAfterRun1[0]!.args.force).toBe(false);
         expect(drainLaunchCids()).toEqual([rlHiddenArchivedCid]);
         expect(drainLaunchedThreadCids()).toEqual([rlHiddenArchivedCid]);
 
@@ -1676,15 +1686,15 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
           hiddenErr2 = err;
         }
         expect(hiddenErr2).toBeInstanceOf(Error);
-        expect(String(hiddenErr2)).toMatch(/not empty/u);
+        expect((hiddenErr2 as Error).message).toBe(expectedHiddenDeleteRefusal);
         expect(drainLaunchCids()).toEqual([]);
         expect(drainLaunchedThreadCids()).toEqual([]);
         expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
-        expect(
-          fakeResume.calls.filter(
-            (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId && c.args.force === true,
-          ),
-        ).toHaveLength(0);
+        const hiddenDeletesAfterRun2 = fakeResume.calls.filter(
+          (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId,
+        );
+        expect(hiddenDeletesAfterRun2).toHaveLength(2);
+        expect(hiddenDeletesAfterRun2.map((c) => c.args.force)).toEqual([false, false]);
 
         // Once the hidden accepted thread becomes visible again, resume reattaches to it, scans its transcript,
         // completes without launching :e11, and keeps the preserved project safe (no force delete).
@@ -1716,11 +1726,11 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(hiddenRecFinal?.transcriptScanOk).toBe(true);
         expect(hiddenRecFinal?.projectPreserved).toBe(true);
         expect(fakeResume.projects.has(hiddenRecAfterRun1!.projectId!)).toBe(true);
-        expect(
-          fakeResume.calls.filter(
-            (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId && c.args.force === true,
-          ),
-        ).toHaveLength(0);
+        const hiddenDeletesFinal = fakeResume.calls.filter(
+          (c) => c.toolName === "t3_project_delete" && c.args.projectId === hiddenRecAfterRun1!.projectId,
+        );
+        expect(hiddenDeletesFinal).toHaveLength(3);
+        expect(hiddenDeletesFinal.map((c) => c.args.force)).toEqual([false, false, false]);
 
         // Sol R7 Blocker 2: A crash after successful cleanup of an old prepared attempt leaves it
         // status="prepared", cleanedUp=true (with launchDispatched preserved by checker_cleaned_up).
@@ -1884,6 +1894,262 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         expect(retiredEpochRes.model).toBe("qwen-3-coder");
         expect(drainLaunchCids()).toEqual([`${retiredEpochCid}:e11`]);
         expect(drainLaunchedThreadCids()).toEqual([`${retiredEpochCid}:e11`]);
+
+        // Sol R8 Finding 2 (dynamic lock): a cleaned-up status="started" checker at the current epoch (:e11)
+        // must be treated as retired and allocate a fresh attempt ID (:e11:retry-1) instead of waiting on the
+        // deleted thread.
+        const retiredStartedCid = `fullsend:${runId}:key:key_writer_a:${baseSha}:retired-started-e11`;
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_started",
+          stage: "checker",
+          transitionId: `${retiredStartedCid}:e11:started`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: `${retiredStartedCid}:e11`,
+            projectId: "proj-retired-started-e11",
+            threadId: "deleted-thread-retired-e11",
+            modelSelection: { provider: "openrouter", model: "qwen-3-coder" },
+            provider: "openrouter",
+            model: "qwen-3-coder",
+            assignmentEpoch: 11,
+            family: "cat-alpha",
+            canonicalModel: "qwen/qwen-3-coder",
+            resolvedRoute: "route-kwa-e11-hidden",
+          },
+        });
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_cleaned_up",
+          stage: "checker",
+          transitionId: `${retiredStartedCid}:e11:cleaned`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: `${retiredStartedCid}:e11`,
+            projectId: "proj-retired-started-e11",
+            modelSelection: { provider: "openrouter", model: "qwen-3-coder" },
+            provider: "openrouter",
+            model: "qwen-3-coder",
+          },
+        });
+        const retiredStartedRes = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch11,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: retiredStartedCid,
+        });
+        expect(retiredStartedRes.clientRequestId).toBe(`${retiredStartedCid}:e11:retry-1`);
+        expect(retiredStartedRes.model).toBe("qwen-3-coder");
+        expect(drainLaunchCids()).toEqual([`${retiredStartedCid}:e11:retry-1`]);
+        expect(drainLaunchedThreadCids()).toEqual([`${retiredStartedCid}:e11:retry-1`]);
+
+        // Sol R8 Finding 3: a writer prepared in epoch 11 (launchDispatched: false) that resumes and completes
+        // under epoch 12 (which changed only key_writer_b's route) must validate against its journaled
+        // dispatch/launch sequence (launchDispatchedSeq), NOT the earlier checker_prepared startedSeq.
+        const prepInE11Cid = `fullsend:${runId}:key:key_writer_a:${baseSha}:prep-e11-resume-e12`;
+        const prepCheckoutDir = join(tmp, "prep-e11-checkout");
+        mkdirSync(join(prepCheckoutDir, ".git", "info"), { recursive: true });
+        const prepProj = (await resumeClient.callTool("t3_project_create", {
+          title: `fullsend-checker-${runId}-prep-e11`,
+          workspaceRoot: prepCheckoutDir,
+        })) as { project?: { id?: string }; id?: string };
+        const prepProjId = String(prepProj.project?.id ?? prepProj.id ?? "");
+        expect(fakeResume.projects.has(prepProjId)).toBe(true);
+        appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "checker_prepared",
+          stage: "checker",
+          transitionId: `${prepInE11Cid}:prepared`,
+          payload: {
+            role: "key_writer_a",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            requestSha256: keyBrief.requestSha256,
+            baseSha,
+            commitSha: baseSha,
+            clientRequestId: prepInE11Cid,
+            projectId: prepProjId,
+            checkoutDir: prepCheckoutDir,
+            modelSelection: {
+              provider: "openrouter",
+              model: "qwen-3-coder",
+              options: v2Lock.roles.key_writer_a.options,
+            },
+            provider: "openrouter",
+            model: "qwen-3-coder",
+            assignmentEpoch: 11,
+            family: "cat-alpha",
+            canonicalModel: "qwen/qwen-3-coder",
+            resolvedRoute: "route-kwa-e11-hidden",
+            launchDispatched: false,
+          },
+        });
+        const prepBeforeE12 = replayJournal(runPaths.journalPath).state.checkers[prepInE11Cid]!;
+        expect(prepBeforeE12.launchDispatchedSeq).toBeUndefined();
+
+        // Unrelated routing change: epoch 12 changes ONLY key_writer_b's route.
+        const epoch12Entry = appendJournalEvent(runPaths.journalPath, {
+          runId,
+          type: "assignment_epoch",
+          stage: "key",
+          transitionId: `${runId}:routing:epoch:12`,
+          payload: {
+            epoch: 12,
+            snapshotId: "snap-dyn-e12",
+            mode: "resolve_remaining",
+            reason: "unrelated_writer_b_route_change",
+            reassignedSlots: ["key_writer_b"],
+            assignments: {
+              key_writer_b: {
+                ...v2Lock.roles.key_writer_b,
+                provider: "claudeAgent",
+                model: "claude-opus-5-5",
+                canonicalModel: "anthropic/claude-opus-5-5",
+                family: "cat-beta",
+                options: [{ id: "effort", value: "high" }],
+                resolvedRoute: "route-kwb-e12-only",
+              },
+            },
+          },
+        });
+        const effLockEpoch12 = effectiveLockForState(v2Lock, replayJournal(runPaths.journalPath).state);
+        const resumedInE12A = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_a",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBrief,
+          lock: effLockEpoch12,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: prepInE11Cid,
+        });
+        expect(resumedInE12A.clientRequestId).toBe(prepInE11Cid);
+        expect(drainLaunchCids()).toEqual([prepInE11Cid]);
+        expect(drainLaunchedThreadCids()).toEqual([prepInE11Cid]);
+
+        const keyBriefB = assembleBrief({
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          expectedRequestSha256: replayJournal(runPaths.journalPath).state.requestSha256!,
+          role: "key_writer_b",
+          briefId: `key-writer-b-${baseSha.slice(0, 12)}`,
+          baseSha,
+          keyPhase: "spec",
+        });
+        const writerBE12Cid = `fullsend:${runId}:key:key_writer_b:${baseSha}:e12-peer`;
+        const resumedInE12B = await runChecker({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: repoDir,
+          role: "key_writer_b",
+          commitSha: baseSha,
+          baseSha,
+          brief: keyBriefB,
+          lock: effLockEpoch12,
+          baseLock: v2Lock,
+          capabilities: makeOpaqueCapabilities(),
+          client: resumeClient,
+          clientRequestId: writerBE12Cid,
+        });
+        expect(drainLaunchCids()).toEqual([resumedInE12B.clientRequestId]);
+        expect(drainLaunchedThreadCids()).toEqual([resumedInE12B.clientRequestId]);
+
+        const stateAfterE12 = replayJournal(runPaths.journalPath).state;
+        const completedAInE12 = stateAfterE12.checkers[prepInE11Cid]!;
+        expect(completedAInE12.assignmentEpoch).toBe(12);
+        expect(completedAInE12.startedSeq).toBeLessThan(epoch12Entry.seq);
+        expect(completedAInE12.launchDispatchedSeq).toBeDefined();
+        expect(completedAInE12.launchDispatchedSeq!).toBeGreaterThan(epoch12Entry.seq);
+
+        const e12KeyDecision = {
+          decision: "skipped_no_contract" as const,
+          baseSha,
+          requestSha256: stateAfterE12.requestSha256!,
+          decidedSeq: stateAfterE12.lastSeq + 1,
+          decidedAt: new Date().toISOString(),
+          keyWriterA: {
+            role: "key_writer_a" as const,
+            provider: "openrouter",
+            model: "qwen-3-coder",
+            family: "cat-alpha",
+            briefId: keyBrief.briefId,
+            briefSha256: keyBrief.briefSha256,
+            status: "no_contract" as const,
+            oracleCommand: null,
+            rules: [],
+            reason: "No deterministic contract.",
+          },
+          keyWriterB: {
+            role: "key_writer_b" as const,
+            provider: "claudeAgent",
+            model: "claude-opus-5-5",
+            family: "cat-beta",
+            briefId: keyBriefB.briefId,
+            briefSha256: keyBriefB.briefSha256,
+            status: "no_contract" as const,
+            oracleCommand: null,
+            rules: [],
+            reason: "No deterministic contract.",
+          },
+        };
+        // Must pass replay: epoch 12 was recorded before writer A's dispatch/launch (even though after checker_prepared).
+        expect(() =>
+          assertReplayedKeyStageValid(e12KeyDecision, {
+            runId,
+            baseSha,
+            expectedRequestSha256: stateAfterE12.requestSha256!,
+            lock: effLockEpoch12,
+            baseLock: v2Lock,
+            routing: stateAfterE12.routing,
+            checkers: {
+              [prepInE11Cid]: completedAInE12,
+              [resumedInE12B.clientRequestId]: stateAfterE12.checkers[resumedInE12B.clientRequestId]!,
+            },
+          }),
+        ).not.toThrow();
+        // Negative check: if writer A's launchDispatchedSeq preceded epoch 12, claiming assignmentEpoch=12 still fails replay.
+        expect(() =>
+          assertReplayedKeyStageValid(e12KeyDecision, {
+            runId,
+            baseSha,
+            expectedRequestSha256: stateAfterE12.requestSha256!,
+            lock: effLockEpoch12,
+            baseLock: v2Lock,
+            routing: stateAfterE12.routing,
+            checkers: {
+              [prepInE11Cid]: { ...completedAInE12, launchDispatchedSeq: epoch12Entry.seq - 1 },
+              [resumedInE12B.clientRequestId]: stateAfterE12.checkers[resumedInE12B.clientRequestId]!,
+            },
+          }),
+        ).toThrow(PipelineInvariantError);
       } finally {
         await resumeClient.close();
         fakeResume.stop();
