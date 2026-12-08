@@ -623,7 +623,10 @@ function parseInputGeneratorCases(
       reason: opts.invalidJsonFormat(err instanceof Error ? err.message : String(err), rawStdout),
     };
   }
-  const overflow = findOverflowingFloat(rawStdout);
+  const overflow = findOverflowingFloat(rawStdout, (p) => {
+    const list = Array.isArray(p) ? p : isRecord(p) && Array.isArray(p.cases) ? p.cases : [];
+    return { cases: list.map((c) => ({ input: isRecord(c) ? c.input : undefined })) };
+  });
   if (overflow) {
     return {
       ok: false,

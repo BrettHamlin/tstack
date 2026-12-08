@@ -719,7 +719,7 @@ describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and gen
       // keytool's failure on that draw, and a disagreement report carrying bare Infinity, are classified stops.
       const keytoolOutputs = [
         { exitCode: 2, stdout: "", stderr: `keytool: input-gen failed (exit 2): ${drawn.stderr.toString("utf8")}` },
-        { exitCode: 3, stdout: '{\n  "status": "DISAGREEMENTS",\n  "disagreements": [\n    {\n      "id": "D-0123456789",\n      "expected_a": Infinity,\n      "expected_b": 2\n    }\n  ]\n}', stderr: "" },
+        { exitCode: 3, stdout: '{\n  "status": "DISAGREEMENTS",\n  "disagreements": [\n    {\n      "id": "D-0123456789",\n      "input": {\n        "id": "customer-123"\n      },\n      "expected_a": Infinity,\n      "expected_b": 2\n    }\n  ]\n}', stderr: "" },
       ];
       for (const out of keytoolOutputs) {
         const grader = new KeytoolGrader({ runnerCommand: "python3 runner.py", inputGen: `python3 ${wrapper}`, runCommand: async () => out });
@@ -740,7 +740,7 @@ describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and gen
         );
         const stop = errorToStop("grade", h.runId, err, { runDir: h.runDir, nextSeq: () => 1, writeAtomic: () => {} });
         expect(stop.stopReason).toBe("non_finite_number");
-        expect(stop.question).toContain(out.exitCode === 2 ? "case #0 input.x" : "disagreement D-0123456789");
+        expect(stop.question).toContain(out.exitCode === 2 ? "case #0 input.x" : "disagreement D-0123456789 has expected_a");
       }
 
       // A public fixture that would reach the oracles as null is refused by name.
@@ -760,6 +760,13 @@ describe("runKeyStage: Phase 4b protocol validation, seeded cross-check, and gen
       });
       expect(oracleRes.ok).toBe(true);
       if (oracleRes.ok) expect(oracleRes.rawStdout).toContain(bigInt);
+      // keytool reads only results[i].value, so an overflow in a field it ignores is not refused.
+      const ignoredField = await runJsonProtocolCommand({
+        argv: ["python3", "-c", `print('{"status":"ok","results":[{"ok":true,"value":1,"metadata":{"p":1e999}}]}')`],
+        cwd: h.runDir,
+        fixtures: [{ layer: "unit", rule: "R1", input: { x: 2 } }],
+      });
+      expect(ignoredField.ok).toBe(true);
     });
   });
 

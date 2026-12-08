@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckoutAsync } from "./checker.ts";
-import { findOverflowingFloat, NON_FINITE_MARKER } from "./codec.ts";
+import { findOverflowingFloat, isRecord, NON_FINITE_MARKER } from "./codec.ts";
 import type { JournalStage } from "./journal_events.ts";
 import { type StopConvertible, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
@@ -99,15 +99,40 @@ export class NonFiniteNumberError extends Error implements StopConvertible {
   }
 }
 
-/** Bare Infinity/NaN in keytool's stdout (Python's json.dumps of a non-finite float), named by the nearest case id. */
+/**
+ * keytool's disagreement report is not JSON when Python wrote a non-finite float as bare Infinity/NaN.
+ * Python reads it back, so the report is parsed structurally there and the containing record's id named.
+ */
+const NON_FINITE_REPORT_PY = String.raw`
+import json, math, sys
+def bad(v, path):
+    if isinstance(v, float) and not math.isfinite(v):
+        return path
+    children = enumerate(v) if isinstance(v, list) else (v.items() if isinstance(v, dict) else ())
+    for k, x in children:
+        found = bad(x, f'{path}[{k}]' if isinstance(v, list) else f'{path}.{k}')
+        if found:
+            return found
+    return None
+report = json.loads(sys.stdin.read())
+for d in report.get('disagreements') or []:
+    for field in ('input', 'expected_a', 'expected_b'):
+        path = bad(d.get(field), field) if isinstance(d, dict) else None
+        if path:
+            print(json.dumps({'id': str(d.get('id')), 'path': path}))
+            sys.exit(0)
+print('null')
+`;
+
 function nonFiniteInKeytoolReport(stdout: string): string | undefined {
-  const m = /(?<=[\s:[,])-?(?:Infinity|NaN)(?=\s*[,\]}\n])/u.exec(stdout);
-  if (!m) return undefined;
-  const ids = [...stdout.slice(0, m.index).matchAll(/"id":\s*"([^"]+)"/gu)];
-  const id = ids.at(-1)?.[1];
-  const lineEnd = stdout.indexOf("\n", m.index);
-  const line = stdout.slice(stdout.lastIndexOf("\n", m.index) + 1, lineEnd === -1 ? undefined : lineEnd).trim();
-  return `${id ? `disagreement ${id} ` : ""}has ${line}`;
+  const proc = Bun.spawnSync(["python3", "-c", NON_FINITE_REPORT_PY], { stdin: Buffer.from(stdout), stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) return undefined;
+  try {
+    const hit = JSON.parse(proc.stdout.toString("utf8")) as { id: string; path: string } | null;
+    return hit ? `disagreement ${hit.id} has ${hit.path} that is not a finite number` : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface GradeFailure {
@@ -972,7 +997,9 @@ export async function runJsonProtocolCommand(params: {
     }
     values.push(r.value);
   }
-  const overflow = findOverflowingFloat(stdout.trim());
+  const overflow = findOverflowingFloat(stdout.trim(), (p) => ({
+    results: (isRecord(p) && Array.isArray(p.results) ? p.results : []).map((r) => ({ value: isRecord(r) ? r.value : undefined })),
+  }));
   if (overflow) {
     return {
       ok: false,

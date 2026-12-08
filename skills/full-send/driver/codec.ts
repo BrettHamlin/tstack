@@ -41,9 +41,11 @@ export function findNonFiniteNumber(value: unknown, path: string): string | unde
  * Path of the first number in raw JSON text that Python's json module reads as a non-finite float:
  * a literal with a fraction or exponent that overflows, such as `1e999`. Python then writes it back
  * as bare `Infinity`, which is not JSON. Integer literals are exact in Python, so a huge integer is
- * not reported. Returns undefined for text that is not JSON; the caller's own parse reports that.
+ * not reported. `select` picks the part of the document the consumer actually reads (fields keytool
+ * ignores are not checked). Returns undefined for text that is not JSON; the caller's own parse
+ * reports that.
  */
-export function findOverflowingFloat(rawJson: string, path = ""): string | undefined {
+export function findOverflowingFloat(rawJson: string, select: (parsed: unknown) => unknown = (p) => p): string | undefined {
   const mark = {};
   let parsed: unknown;
   try {
@@ -55,7 +57,7 @@ export function findOverflowingFloat(rawJson: string, path = ""): string | undef
   } catch {
     return undefined;
   }
-  return findPath(parsed, (v) => v === mark, path);
+  return findPath(select(parsed), (v) => v === mark, "");
 }
 
 /**
