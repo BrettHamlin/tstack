@@ -1785,7 +1785,7 @@ export class ShellGateRecorder implements GateRecorder {
         akArgs.push("--files", ...trackedFiles);
         const oracleFiles = gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
         if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) {
-          akArgs.push("--oracle-files", ...oracleFiles, "--copy-base-ref", diffBaseSha);
+          akArgs.push("--oracle-files", ...oracleFiles, "--copy-base-ref", ctx.baseSha);
         }
       }
     } else {

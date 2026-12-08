@@ -442,9 +442,8 @@ export async function runVerificationCycle(
             runId,
             repoRoot,
             baseCommitSha: baseSha,
-            // After a base-drift merge the copy check discounts and selects files against the updated base,
-            // matching the diff base the gate certifies.
-            ...((postProofState.mergeBaseUpdateCount ?? 0) > 0 ? { copyBaseSha: effectiveBaseSha } : {}),
+            // Keep copy-check discounting pinned to the locked oracle base (baseCommitSha), while
+            // selecting changed candidate files against effectiveBaseSha after base-drift merges.
             headCommitSha: headSha,
             requestSha256,
             oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
