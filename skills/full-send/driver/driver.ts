@@ -196,7 +196,7 @@ function readDriverRevisionFromRepo(repoDir: string): DriverRevision | undefined
   if (treeType.exitCode !== 0 || treeType.stdout.trim() !== "tree") {
     return undefined;
   }
-  const status = runGitIn(canonicalRepo, ["status", "--porcelain", "--", E2E_TREE_PATH]);
+  const status = runGitIn(canonicalRepo, ["status", "--porcelain", "--untracked-files=all", "--", E2E_TREE_PATH]);
   const driverDirty = status.exitCode !== 0 || status.stdout.trim().length > 0;
   return {
     driverCommitSha: commitSha,

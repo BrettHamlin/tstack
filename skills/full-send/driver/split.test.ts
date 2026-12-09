@@ -301,6 +301,17 @@ describe("split stage", () => {
           expect(r.driver_tree_sha).toBe(tree1);
           expect(r.match_mode).toBe("exact_tree");
         }
+
+        // Untracked driver files must mark driverDirty even when git config status.showUntrackedFiles=no.
+        gitWithDate(["config", "status.showUntrackedFiles", "no"], frozenDriverRepo, t2Sec);
+        writeFileSync(join(frozenDriverRepo, "skills", "full-send", "driver", "untracked-probe.ts"), "export const x = 1;\n");
+        const dirtyInit = s.initRun({
+          requestBytes: Buffer.from("Check untracked driver file detection.\n", "utf8"),
+          lockPath: frozenLockPath,
+          mode: "full",
+        });
+        expect(createdPayload(dirtyInit.runPaths.journalPath).driverDirty).toBe(true);
+        expect(replayJournal(dirtyInit.runPaths.journalPath).state.driverDirty).toBe(true);
       },
     );
   });
