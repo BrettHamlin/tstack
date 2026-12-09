@@ -219,7 +219,8 @@ function deltasEqual(a: number, b: number): boolean {
 }
 
 type ArrayTransitionOp =
-  | { readonly op: "append" | "pop" | "prepend" | "shift"; readonly items: ReadonlyArray<string> }
+  | { readonly op: "append" | "prepend"; readonly items: ReadonlyArray<string> }
+  | { readonly op: "pop" | "shift"; readonly count: number }
   | { readonly op: "reverse" };
 
 function arrayTransitionOp(prev: unknown, curr: unknown): ReadonlyArray<ArrayTransitionOp> | undefined {
@@ -238,12 +239,12 @@ function arrayTransitionOp(prev: unknown, curr: unknown): ReadonlyArray<ArrayTra
       ops.push({ op: "prepend", items: c.slice(0, offset) });
     }
   } else if (p.length > c.length) {
+    const count = p.length - c.length;
     if (c.every((v, i) => p[i] === v)) {
-      ops.push({ op: "pop", items: p.slice(c.length) });
+      ops.push({ op: "pop", count });
     }
-    const offset = p.length - c.length;
-    if (c.every((v, i) => p[offset + i] === v)) {
-      ops.push({ op: "shift", items: p.slice(0, offset) });
+    if (c.every((v, i) => p[count + i] === v)) {
+      ops.push({ op: "shift", count });
     }
   } else if (p.length > 0 && p.some((v, i) => c[i] !== v) && p.every((v, i) => c[p.length - 1 - i] === v)) {
     ops.push({ op: "reverse" });
@@ -277,7 +278,7 @@ function objectTransitionsMatch(
     if (!bChanged && !cChanged) continue;
     if (!bChanged) return false;
     if (!cChanged) {
-      if (bcCanon === ccCanon) continue;
+      if (bcCanon === ccCanon && (bc === undefined || bc === "" || bc === null)) continue;
       return false;
     }
     if (bpCanon === cpCanon && bcCanon === ccCanon) continue;
@@ -341,7 +342,7 @@ function stateTransitionMatches(bPrev: unknown, bCurr: unknown, cPrev: unknown, 
     return objectTransitionsMatch(bpo!, bco!, cpo!, cco!);
   }
   if (cChanged) return true;
-  return canonical(bCurr) === canonical(cCurr) && (bCurr === "" || bCurr === undefined || bCurr === null);
+  return canonical(bCurr) === canonical(cCurr) && (bCurr === "" || bCurr === undefined);
 }
 
 /**
