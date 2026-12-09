@@ -22,7 +22,7 @@
       "model": "gpt-6.2-sol",
       "family": "openai",
       "options": [
-        { "id": "reasoningEffort", "value": "high" }
+        { "id": "reasoningEffort", "value": "medium" }
       ],
       "timeoutMs": 300000,
       "maxRounds": 1,
@@ -82,7 +82,7 @@
       "model": "claude-fable-5-2",
       "family": "anthropic",
       "options": [
-        { "id": "effort", "value": "high" }
+        { "id": "effort", "value": "low" }
       ],
       "timeoutMs": 300000,
       "maxRounds": 2,
