@@ -1777,21 +1777,14 @@ export function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOv
   });
 }
 
-const CHECKER_OWNERSHIP_MARKER_LINE_RE = /^<!-- fullsend-checker-ownership: (\{[^\r\n]+\}) -->$/gmu;
-const DRIVER_BRIEF_HEADING_RE = /\n\n---\n\n## (?:Checker Role: [^\r\n]+|Code-Assembled Context \([^)\r\n]+\))\n/gu;
-
-function findDriverBriefHeadingEndOffset(text: string): number {
-  const claimsDelimiter = `\n\n## ${CLAIMS_HEADING}\n\n`;
-  const claimsIdx = text.lastIndexOf(claimsDelimiter);
-  const searchSlice = claimsIdx !== -1 ? text.slice(0, claimsIdx) : text;
-  let lastEnd = -1;
-  for (const m of searchSlice.matchAll(DRIVER_BRIEF_HEADING_RE)) {
-    if (m.index !== undefined) {
-      lastEnd = m.index + m[0].length;
-    }
-  }
-  return lastEnd;
-}
+const CHECKER_OWNERSHIP_MARKER_SINGLE_LINE_RE = /^<!-- fullsend-checker-ownership: (\{[^\r\n]+\}) -->$/u;
+const OVERSIZED_POINTER_HEADER_LINE_RE =
+  /^Your brief is ([1-9]\d*) characters, too large to send in this message, so the driver wrote it, complete and unabridged, to `\.git\/fullsend-brief\.md` under the root of this workspace \(sha256 `([0-9a-f]{64})`\)\.$/u;
+const OVERSIZED_POINTER_FIXED_BULLETS: ReadonlyArray<string> = [
+  "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
+  "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
+  "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
+];
 const OWNERSHIP_READ_MAX_CHARS = 20_000;
 const OWNERSHIP_READ_MAX_CHUNKS = 10;
 
@@ -1818,23 +1811,59 @@ export function formatCheckerOwnershipMarker(params: {
   return `<!-- fullsend-checker-ownership: ${payload} -->`;
 }
 
-function parseCheckerOwnershipMarkers(text: string): CheckerOwnershipMarker[] {
-  const found: CheckerOwnershipMarker[] = [];
-  for (const match of text.matchAll(CHECKER_OWNERSHIP_MARKER_LINE_RE)) {
-    try {
-      const parsed = JSON.parse(match[1]!) as unknown;
-      if (!isRecord(parsed)) continue;
-      const cid = readTrimmed(parsed.clientRequestId);
-      const sha = readTrimmed(parsed.briefSha256);
-      const briefId = readTrimmed(parsed.briefId);
-      if (cid && sha) {
-        found.push(omitUndefined({ clientRequestId: cid, briefSha256: sha, briefId }));
-      }
-    } catch {
-      // Ignore malformed marker JSON.
-    }
+function parseSingleCheckerOwnershipMarkerLine(line: string): CheckerOwnershipMarker | undefined {
+  const match = CHECKER_OWNERSHIP_MARKER_SINGLE_LINE_RE.exec(line);
+  if (!match?.[1]) return undefined;
+  try {
+    const parsed = JSON.parse(match[1]) as unknown;
+    if (!isRecord(parsed)) return undefined;
+    const cid = readTrimmed(parsed.clientRequestId);
+    const sha = readTrimmed(parsed.briefSha256);
+    const briefId = readTrimmed(parsed.briefId);
+    if (!cid || !sha) return undefined;
+    return omitUndefined({ clientRequestId: cid, briefSha256: sha, briefId });
+  } catch {
+    return undefined;
   }
-  return found;
+}
+
+function parseOversizedPointerOwnershipMessage(
+  messageText: string,
+): {
+  readonly marker: CheckerOwnershipMarker;
+  readonly hasForbiddenReminder: boolean;
+} | undefined {
+  const lines = messageText.split("\n");
+  if (lines.length < 9) return undefined;
+  if (lines[0] !== "# Your brief is in a file") return undefined;
+  if (lines[1] !== "") return undefined;
+  const headerMatch = OVERSIZED_POINTER_HEADER_LINE_RE.exec(lines[2] ?? "");
+  if (!headerMatch?.[2]) return undefined;
+  const pointerBriefSha256 = headerMatch[2];
+  if (lines[3] !== "") return undefined;
+  for (let i = 0; i < OVERSIZED_POINTER_FIXED_BULLETS.length; i += 1) {
+    if (lines[4 + i] !== OVERSIZED_POINTER_FIXED_BULLETS[i]) return undefined;
+  }
+  let idx = 4 + OVERSIZED_POINTER_FIXED_BULLETS.length;
+  let hasForbiddenReminder = false;
+  if (lines[idx] === `- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`) {
+    hasForbiddenReminder = true;
+    idx += 1;
+  }
+  if (lines[idx] === "" && lines[idx + 1] === "## Runtime Scratch Folder Override") {
+    if (
+      lines[idx + 2] !== "" ||
+      !(lines[idx + 3] ?? "").startsWith(`This checkout already tracks \`${CHECKER_SCRATCH_DIR}\`, so the driver allocated \``) ||
+      !(lines[idx + 4] ?? "").startsWith("- Scratch files:")
+    ) {
+      return undefined;
+    }
+    idx += 5;
+  }
+  if (idx !== lines.length - 2 || lines[idx] !== "") return undefined;
+  const marker = parseSingleCheckerOwnershipMarkerLine(lines[idx + 1] ?? "");
+  if (!marker || marker.briefSha256 !== pointerBriefSha256) return undefined;
+  return { marker, hasForbiddenReminder };
 }
 
 function matchesCheckerOwnershipMessage(
@@ -1847,29 +1876,24 @@ function matchesCheckerOwnershipMessage(
 ): boolean {
   const expectedOwnershipCid = normalizeOwnershipClientRequestId(expected.clientRequestId);
   const expectForbiddenRetry = isForbiddenRetryCid(expected.clientRequestId);
-  const isOversizedPointer = messageText.startsWith("# Your brief is in a file\n");
+  const pointerParsed = parseOversizedPointerOwnershipMessage(messageText);
   let marker: CheckerOwnershipMarker | undefined;
   let hasForbiddenReminder: boolean;
-  if (isOversizedPointer) {
-    hasForbiddenReminder = messageText.includes(`\n- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`);
-    marker = parseCheckerOwnershipMarkers(messageText).at(-1);
+  if (pointerParsed) {
+    marker = pointerParsed.marker;
+    hasForbiddenReminder = pointerParsed.hasForbiddenReminder;
   } else {
-    hasForbiddenReminder = messageText.endsWith(`\n\n${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`);
-    const headingEnd = findDriverBriefHeadingEndOffset(messageText);
-    if (headingEnd !== -1) {
-      const firstLine = messageText.slice(headingEnd).split(/\r?\n/u, 1)[0] ?? "";
-      marker = parseCheckerOwnershipMarkers(firstLine)[0];
-    } else {
-      const sepIdx = messageText.indexOf(BRIEF_SEPARATOR);
-      if (sepIdx === -1) return false;
-      let section = messageText.slice(sepIdx + BRIEF_SEPARATOR.length);
-      const claimsDelimiter = `\n\n## ${CLAIMS_HEADING}\n\n`;
-      const claimsIdx = section.lastIndexOf(claimsDelimiter);
-      if (claimsIdx !== -1) {
-        section = section.slice(0, claimsIdx);
-      }
-      marker = parseCheckerOwnershipMarkers(section).at(-1);
-    }
+    const reminderSuffix = `\n\n${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`;
+    hasForbiddenReminder = messageText.endsWith(reminderSuffix);
+    const bodyWithoutReminder = hasForbiddenReminder
+      ? messageText.slice(0, messageText.length - reminderSuffix.length)
+      : messageText;
+    const lastBlankIdx = bodyWithoutReminder.lastIndexOf("\n\n");
+    if (lastBlankIdx === -1) return false;
+    const beforeMarker = bodyWithoutReminder.slice(0, lastBlankIdx);
+    if (!beforeMarker.includes(BRIEF_SEPARATOR)) return false;
+    const trailingLine = bodyWithoutReminder.slice(lastBlankIdx + 2);
+    marker = parseSingleCheckerOwnershipMarkerLine(trailingLine);
   }
   if (hasForbiddenReminder !== expectForbiddenRetry) return false;
   if (!marker) return false;
@@ -1904,14 +1928,25 @@ async function readCompleteInitialMessageText(
       }),
       "t3_thread_read(messages:ownership)",
     );
-    const chunkItem = chunk.item ?? chunk.items.find((i) => i.itemId === firstItem.itemId) ?? chunk.items[0];
-    const piece = chunk.text ?? chunkItem?.text ?? "";
+    const candidateItem =
+      chunk.item?.itemId === firstItem.itemId
+        ? chunk.item
+        : chunk.items.find((i) => i.itemId === firstItem.itemId);
+    if (
+      !candidateItem ||
+      candidateItem.itemId !== firstItem.itemId ||
+      (candidateItem.position !== undefined && candidateItem.position !== 0) ||
+      (candidateItem.type !== undefined && candidateItem.type !== "user_message")
+    ) {
+      return { text: fullText, complete: false };
+    }
+    const piece = candidateItem.text ?? "";
     if (piece.length === 0) {
       return { text: fullText, complete: false };
     }
     fullText += piece;
-    truncated = chunk.textTruncated === true || chunkItem?.textTruncated === true;
-    nextOffset = chunk.nextTextOffset ?? chunkItem?.nextTextOffset;
+    truncated = chunk.textTruncated === true || candidateItem.textTruncated === true;
+    nextOffset = chunk.nextTextOffset ?? candidateItem.nextTextOffset;
   }
   return { text: fullText, complete: !truncated };
 }
@@ -2045,10 +2080,10 @@ async function resolveRetainedCheckerThread(
         // verify ownership via the deterministic marker embedded in the initial launch user_message.
         const firstItem = read.items[0];
         if (!firstItem) continue;
-        if (firstItem.position !== undefined && firstItem.position !== 0) continue;
-        if (firstItem.type !== undefined && firstItem.type !== "user_message") continue;
-        if (typeof firstItem.raw.creationSource === "string" && firstItem.raw.creationSource !== "mcp") continue;
-        if (typeof firstItem.raw.visibility === "string" && firstItem.raw.visibility !== "local") continue;
+        if (firstItem.position !== 0) continue;
+        if (firstItem.type !== "user_message") continue;
+        if (firstItem.raw.creationSource !== "mcp") continue;
+        if (firstItem.raw.visibility !== "local") continue;
         const full = await readCompleteInitialMessageText(port, boundRpc, candId, firstItem);
         if (!full.complete) {
           readCoverageUncertain = true;
@@ -3115,22 +3150,12 @@ export function prepareCheckerLaunchMessage(params: {
           formatCheckerScratchRuleLine(params.scratchDirRel),
         ].join("\n")
       : "";
-  let inlineBody = params.briefText;
-  if (ownershipMarker) {
-    const headingEnd = findDriverBriefHeadingEndOffset(params.briefText);
-    if (headingEnd !== -1) {
-      inlineBody = `${params.briefText.slice(0, headingEnd)}${ownershipMarker}\n${params.briefText.slice(headingEnd)}`;
-    } else {
-      const claimsDelimiter = `\n\n## ${CLAIMS_HEADING}\n\n`;
-      const claimsIdx = params.briefText.lastIndexOf(claimsDelimiter);
-      inlineBody =
-        claimsIdx !== -1
-          ? `${params.briefText.slice(0, claimsIdx)}\n\n${ownershipMarker}${params.briefText.slice(claimsIdx)}`
-          : `${params.briefText}${params.briefText.endsWith("\n") ? "\n" : "\n\n"}${ownershipMarker}\n`;
-    }
-  }
-  if (inlineBody.length + scratchOverride.length + forbiddenToolReminder.length <= INLINE_BRIEF_MAX_CHARS) {
-    return `${inlineBody}${scratchOverride}${forbiddenToolReminder}`;
+  const ownershipSuffix = ownershipMarker ? `\n\n${ownershipMarker}` : "";
+  if (
+    params.briefText.length + scratchOverride.length + ownershipSuffix.length + forbiddenToolReminder.length <=
+    INLINE_BRIEF_MAX_CHARS
+  ) {
+    return `${params.briefText}${scratchOverride}${ownershipSuffix}${forbiddenToolReminder}`;
   }
   writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), params.briefText, { encoding: "utf8", mode: 0o600 });
   return [
@@ -3142,8 +3167,8 @@ export function prepareCheckerLaunchMessage(params: {
     "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
     "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
     ...(params.forbidOrchestrationToolsReminder ? [`- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`] : []),
-    ...(ownershipMarker ? ["", ownershipMarker] : []),
     ...(scratchOverride ? [scratchOverride] : []),
+    ...(ownershipMarker ? ["", ownershipMarker] : []),
   ].join("\n");
 }
 

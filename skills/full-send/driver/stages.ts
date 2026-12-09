@@ -1048,6 +1048,7 @@ type ParsedLegacyCheckerEpoch =
 
 const CANONICAL_EPOCH_SEGMENT_RE = /^e(0|[1-9]\d*)$/u;
 const LEGACY_RETRY_SEGMENT_RE = /^(?:retry-[1-9]\d*|resumed-[1-9]\d*|cap-retry-2|forbidden-retry-2)$/u;
+const LEGACY_ROUND_SEGMENT_RE = /^r[1-9]\d*$/u;
 
 function parseLegacyCheckerEpochFromKeySpecCid(
   clientRequestId: string,
@@ -1086,10 +1087,8 @@ function parseLegacyCheckerEpochFromKeySpecCid(
   if (!Number.isSafeInteger(epochNum) || epochNum < 0) {
     return { kind: "malformed" };
   }
-  for (let i = 0; i < epochIdx; i += 1) {
-    if (LEGACY_RETRY_SEGMENT_RE.test(segments[i]!)) {
-      return { kind: "malformed" };
-    }
+  if (epochIdx > 1 || (epochIdx === 1 && !LEGACY_ROUND_SEGMENT_RE.test(segments[0]!))) {
+    return { kind: "malformed" };
   }
   for (let i = epochIdx + 1; i < segments.length; i += 1) {
     if (!LEGACY_RETRY_SEGMENT_RE.test(segments[i]!)) {

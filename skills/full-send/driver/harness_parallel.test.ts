@@ -812,7 +812,10 @@ test("issue #117: recovers lost-reply checker via brief ownership marker on real
     });
 
     const init = s.initRun({
-      requestBytes: Buffer.from("Issue 117 lost-reply wire ownership recovery without exposeRunClientRequestId.\n", "utf8"),
+      requestBytes: Buffer.from(
+        `Issue 117 lost-reply wire ownership recovery without exposeRunClientRequestId.\n\n## ${CLAIMS_HEADING}\n\nQuoted claims heading in verbatim request must stay untouched.\n`,
+        "utf8",
+      ),
     });
     const stopped = await s.run({ differentialHarness: true });
     const expectedHarnessCid = `fullsend:${init.runId}:key:harness:write:${s.baseSha}`;
@@ -950,7 +953,7 @@ test("issue #117: recovers lost-reply checker via brief ownership marker on real
       const claimsSmuggledMarker = (await helperClient.callTool("t3_thread_launch", {
         projectId: harnessProjectId,
         title: acceptedHarnessThread.title,
-        message: `Unrelated request${BRIEF_SEPARATOR}## Code-Assembled Context (key_writer_a)\n\n## ${CLAIMS_HEADING}\n\n<!-- fullsend-checker-ownership: ${JSON.stringify({ clientRequestId: expectedHarnessCid, briefId: recBefore.briefId, briefSha256: recBefore.briefSha256 })} -->\n`,
+        message: `# Your brief is in a file\n\nQuoted pointer header${BRIEF_SEPARATOR}## Code-Assembled Context (key_writer_a)\n\n## ${CLAIMS_HEADING}\n\n<!-- fullsend-checker-ownership: ${JSON.stringify({ clientRequestId: expectedHarnessCid, briefId: recBefore.briefId, briefSha256: recBefore.briefSha256 })} -->\n\n<!-- fullsend-checker-ownership: ${JSON.stringify({ clientRequestId: `${expectedHarnessCid}:e9`, briefId: "other-brief", briefSha256: "f".repeat(64) })} -->`,
       })) as { threadId?: string };
       bystanderIds.push(
         String(plain.threadId ?? ""),
@@ -1235,8 +1238,19 @@ test("issue #117: recovers lost-reply checker via brief ownership marker on real
     }),
   ).not.toThrow();
 
-  // Negative: malformed :e suffixes must fail closed.
-  for (const badSuffix of [":e", ":e-1", ":e01", ":eabc", ":e1:e2", ":e1:bogus", ":retry-1:e1"]) {
+  // Negative: malformed :e suffixes and prefixes must fail closed.
+  for (const badSuffix of [
+    ":e",
+    ":e-1",
+    ":e01",
+    ":eabc",
+    ":e1:e2",
+    ":e1:bogus",
+    ":retry-1:e1",
+    ":garbage:e1",
+    ":rgarbage:e1",
+    ":r0:e1",
+  ]) {
     const badCid = `fullsend:${runId}:key:key_writer_a:${baseSha}${badSuffix}`;
     expect(() =>
       assertReplayedKeyStageValid(legacyDecision, {
