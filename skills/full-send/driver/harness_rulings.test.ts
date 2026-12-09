@@ -32,19 +32,21 @@ function harnessRun(command: string, allowed: ReadonlyArray<AllowedRow>, request
     payload: { status: "provided", command, allowed, reason: "test" },
   });
   const arbiterCalls: HarnessVariantToRule[][] = [];
+  const arbiterSetIds: string[] = [];
   const check = (repo: string, baseSha: string, headSha: string, rule: (v: HarnessVariantToRule) => Omit<HarnessVariantRuling, "id">) =>
     checkHarnessOnHead({
       runId: "r", runDir, journalPath, repoRoot: repo, baseSha, headSha,
       state: { stopResumptions: [] } as unknown as ReplayedRunState,
       append: (p) => appendNextJournalEntry(journalPath, { runId: "r", type: "harness_recorded", stage: "harness", transitionId: `r:harness:${p.attempt}`, payload: p }),
       requestText: request,
-      ruleVariants: async (variants) => {
+      ruleVariants: async (variants, setId) => {
         arbiterCalls.push([...variants]);
+        arbiterSetIds.push(setId);
         return variants.map((v) => ({ id: v.id, ...rule(v) }));
       },
       appendRuling: (p) => appendNextJournalEntry(journalPath, { runId: "r", type: "harness_variants_ruled", stage: "harness", transitionId: `r:harness:ruled:${p.headSha}`, payload: p }),
     });
-  return { check, arbiterCalls };
+  return { check, arbiterCalls, arbiterSetIds };
 }
 
 // `add` with no name prints USAGE; `add -` prints its own copy, USAGE2, so a head can change it separately.
@@ -189,4 +191,101 @@ test("differences with the same output but different step inputs are ruled per i
   expect(legacyCmp.diffCount).toBe(1);
   expect(legacyCmp.signatures[0]!.variants[0]).not.toHaveProperty("input");
   expect(() => harness.parseHarnessOutput(legacyBase, { requireInput: true })).toThrow(/input/i);
+
+  // Finding 1: 6+ (here 22) distinct inputs sharing the same output transition (exit 2 -> 0) stay within
+  // HARNESS_MAX_RULED_VARIANTS (outputVariantCount = 1 <= 5) and are ruled in bounded batches of HARNESS_ARBITER_BATCH_SIZE.
+  const MANY_APP = (selfExit: number, missingExit: number) =>
+    `SELF_EXIT=${selfExit}\nMISSING_EXIT=${missingExit}\n`;
+  const MANY_HARNESS = [
+    ". ./app.sh",
+    "step=0",
+    "for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do",
+    `  printf '{"seed":1,"step":%d,"op":"rename","input":["rename","k%d","k%d"],"obs":{"exit":%d}}\n' "$step" "$i" "$i" "$SELF_EXIT"`,
+    "  step=$((step + 1))",
+    "done",
+    `printf '{"seed":1,"step":%d,"op":"rename","input":["rename","missing","b"],"obs":{"exit":%d}}\n' "$step" "$MISSING_EXIT"`,
+  ].join("\n");
+  const manyRepo = repoWithCommits([
+    { "app.sh": MANY_APP(2, 2) },
+    { "app.sh": MANY_APP(0, 0) },
+    { "app.sh": MANY_APP(0, 2) },
+  ]);
+  const manyRun = harnessRun(MANY_HARNESS, [], RENAME_REQUEST);
+  const manyRule = (v: HarnessVariantToRule) => {
+    const inp = v.input as string[];
+    return Array.isArray(inp) && inp[1] === inp[2]
+      ? { allow: true, request_quote: "Allow self-rename: renaming a key to itself exits 0 as a no-op.", reason: "requested self-rename" }
+      : { allow: false, request_quote: "", reason: "missing source must still fail" };
+  };
+  const manyA = await manyRun.check(manyRepo.repo, manyRepo.shas[0]!, manyRepo.shas[1]!, manyRule);
+  expect(manyRun.arbiterCalls.length).toBe(2);
+  expect(manyRun.arbiterCalls[0]!.length).toBe(harness.HARNESS_ARBITER_BATCH_SIZE);
+  expect(manyRun.arbiterCalls[1]!.length).toBe(2);
+  expect(manyRun.arbiterCalls[0]![0]!.id).toBe("v1");
+  expect(manyRun.arbiterCalls[0]![harness.HARNESS_ARBITER_BATCH_SIZE - 1]!.id).toBe(`v${harness.HARNESS_ARBITER_BATCH_SIZE}`);
+  expect(manyRun.arbiterCalls[1]![0]!.id).toBe("v1");
+  expect(manyRun.arbiterCalls[1]![1]!.id).toBe("v2");
+  expect(new Set(manyRun.arbiterSetIds).size).toBe(2);
+  expect(manyA.kind).toBe("fix");
+  const manyFeedback = manyA.kind === "fix" ? manyA.feedback : "";
+  expect(manyFeedback).toContain("rename -> exit (1 step(s))");
+  expect(manyFeedback).toContain('["rename","missing","b"]');
+  expect(manyFeedback).not.toContain('["rename","k0","k0"]');
+  const manyB = await manyRun.check(manyRepo.repo, manyRepo.shas[0]!, manyRepo.shas[2]!, manyRule);
+  expect(manyB.kind).toBe("passed");
+  expect(manyRun.arbiterCalls.length).toBe(2);
+
+  // Six distinct output transitions still exceed HARNESS_MAX_RULED_VARIANTS and are not exemptible.
+  const sixOutBase = Array.from({ length: 6 }, (_, i) => ({ seed: 1, step: i, op: "rename", input: ["rename", `k${i}`, `k${i}`], obs: { exit: 2 } }));
+  const sixOutCand = Array.from({ length: 6 }, (_, i) => ({ seed: 1, step: i, op: "rename", input: ["rename", `k${i}`, `k${i}`], obs: { exit: i + 10 } }));
+  const sixOutCmp = harness.compareHarnessRuns(sixOutBase, sixOutCand, []);
+  expect(sixOutCmp.signatures[0]!.outputVariantCount).toBe(6);
+  expect(sixOutCmp.signatures[0]!.variantCount).toBe(6);
+
+  // Finding 2: unsafe precision-losing integers in `input` are rejected; safe integers, normal floats, and string-encoded big ints pass.
+  expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":9007199254740992,"obs":{"exit":0}}\n')).toThrow(/precision/i);
+  expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":[9007199254740993],"obs":{"exit":0}}\n')).toThrow(/precision/i);
+  expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":{"id":-9007199254740993},"obs":{"exit":0}}\n')).toThrow(/precision/i);
+  expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":1.0000000000000000001,"obs":{"exit":0}}\n')).toThrow(/precision/i);
+  const safeParsed = harness.parseHarnessOutput(
+    '{"seed":1,"step":0,"op":"rename","input":[0,-42,9007199254740991,-9007199254740991,1.5,"9007199254740993"],"obs":{"exit":0}}\n',
+  );
+  expect(safeParsed.length).toBe(1);
+
+  // Finding 3: an ordinary observation literally named "<input>" is not marked structural when step inputs match and is eligible for arbitration,
+  // and does not collide with a structural step-input mismatch on the same op.
+  const obsInputCmp = harness.compareHarnessRuns(
+    [
+      { seed: 1, step: 0, op: "rename", input: ["rename", "a", "a"], obs: { "<input>": "old" } },
+      { seed: 1, step: 1, op: "rename", input: ["rename", "x", "y"], obs: { "<input>": "same" } },
+    ],
+    [
+      { seed: 1, step: 0, op: "rename", input: ["rename", "a", "a"], obs: { "<input>": "new" } },
+      { seed: 1, step: 1, op: "rename", input: ["rename", "x", "z"], obs: { "<input>": "same" } },
+    ],
+    [],
+  );
+  expect(obsInputCmp.signatures.length).toBe(2);
+  expect(obsInputCmp.signatures.map((s) => ({ obs: s.obs, structural: s.structural }))).toEqual([
+    { obs: "<input>", structural: false },
+    { obs: "<input>", structural: true },
+  ]);
+
+  const OBS_INPUT_HARNESS = [
+    ". ./app.sh",
+    `printf '{"seed":1,"step":0,"op":"rename","input":["rename","a","a"],"obs":{"<input>":"%s"}}\n' "$OBS_VAL"`,
+  ].join("\n");
+  const obsInputRepo = repoWithCommits([
+    { "app.sh": 'OBS_VAL="old"\n' },
+    { "app.sh": 'OBS_VAL="new"\n' },
+  ]);
+  const obsInputRun = harnessRun(OBS_INPUT_HARNESS, [], RENAME_REQUEST);
+  const obsInputRes = await obsInputRun.check(obsInputRepo.repo, obsInputRepo.shas[0]!, obsInputRepo.shas[1]!, () => ({
+    allow: true,
+    request_quote: "Allow self-rename: renaming a key to itself exits 0 as a no-op.",
+    reason: "ordinary <input> observation allowed",
+  }));
+  expect(obsInputRun.arbiterCalls.length).toBe(1);
+  expect(obsInputRun.arbiterCalls[0]![0]!.obs).toBe("<input>");
+  expect(obsInputRes.kind).toBe("passed");
 });
