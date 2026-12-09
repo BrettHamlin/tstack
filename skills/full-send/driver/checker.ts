@@ -1851,10 +1851,16 @@ function parseOversizedPointerOwnershipMessage(
     idx += 1;
   }
   if (lines[idx] === "" && lines[idx + 1] === "## Runtime Scratch Folder Override") {
+    const scratchAllocMatch =
+      /^This checkout already tracks `([^`]+)`, so the driver allocated `([^`]+)\/` instead\.$/u.exec(
+        lines[idx + 3] ?? "",
+      );
     if (
       lines[idx + 2] !== "" ||
-      !(lines[idx + 3] ?? "").startsWith(`This checkout already tracks \`${CHECKER_SCRATCH_DIR}\`, so the driver allocated \``) ||
-      !(lines[idx + 4] ?? "").startsWith("- Scratch files:")
+      !scratchAllocMatch ||
+      scratchAllocMatch[1] !== CHECKER_SCRATCH_DIR ||
+      !scratchAllocMatch[2] ||
+      lines[idx + 4] !== formatCheckerScratchRuleLine(scratchAllocMatch[2])
     ) {
       return undefined;
     }
