@@ -185,36 +185,41 @@ function numericDelta(prev: unknown, curr: unknown): number | undefined {
 function deltasEqual(a: number, b: number): boolean {
   if (a === b) return true;
   if (Number.isInteger(a) && Number.isInteger(b)) return false;
-  return Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+  if ((a > 0 && b < 0) || (a < 0 && b > 0)) return false;
+  return Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
 }
 
-function arrayMultisetDelta(
-  prev: unknown,
-  curr: unknown,
-): { readonly added: string[]; readonly removed: string[] } | undefined {
+type ArrayTransitionOp =
+  | { readonly op: "append" | "pop" | "prepend" | "shift"; readonly items: ReadonlyArray<string> }
+  | { readonly op: "reverse" };
+
+function arrayTransitionOp(prev: unknown, curr: unknown): ReadonlyArray<ArrayTransitionOp> | undefined {
   if (prev !== undefined && !Array.isArray(prev)) return undefined;
   if (curr !== undefined && !Array.isArray(curr)) return undefined;
   if (prev === undefined && curr === undefined) return undefined;
-  const counts = new Map<string, number>();
-  for (const item of prev ?? []) {
-    const k = canonical(item);
-    counts.set(k, (counts.get(k) ?? 0) + 1);
+  const p = (prev ?? []).map(canonical);
+  const c = (curr ?? []).map(canonical);
+  const ops: ArrayTransitionOp[] = [];
+  if (c.length > p.length) {
+    if (p.every((v, i) => c[i] === v)) {
+      ops.push({ op: "append", items: c.slice(p.length) });
+    }
+    const offset = c.length - p.length;
+    if (p.every((v, i) => c[offset + i] === v)) {
+      ops.push({ op: "prepend", items: c.slice(0, offset) });
+    }
+  } else if (p.length > c.length) {
+    if (c.every((v, i) => p[i] === v)) {
+      ops.push({ op: "pop", items: p.slice(c.length) });
+    }
+    const offset = p.length - c.length;
+    if (c.every((v, i) => p[offset + i] === v)) {
+      ops.push({ op: "shift", items: p.slice(0, offset) });
+    }
+  } else if (p.length > 0 && p.some((v, i) => c[i] !== v) && p.every((v, i) => c[p.length - 1 - i] === v)) {
+    ops.push({ op: "reverse" });
   }
-  const added: string[] = [];
-  for (const item of curr ?? []) {
-    const k = canonical(item);
-    const n = counts.get(k) ?? 0;
-    if (n > 0) counts.set(k, n - 1);
-    else added.push(k);
-  }
-  const removed: string[] = [];
-  for (const [k, n] of counts) {
-    for (let i = 0; i < n; i++) removed.push(k);
-  }
-  if (added.length === 0 && removed.length === 0) return undefined;
-  added.sort();
-  removed.sort();
-  return { added, removed };
+  return ops.length > 0 ? ops : undefined;
 }
 
 function objectTransitionsMatch(
@@ -241,20 +246,13 @@ function objectTransitionsMatch(
     const bChanged = bpCanon !== bcCanon;
     const cChanged = cpCanon !== ccCanon;
     if (!bChanged && !cChanged) continue;
+    if (!bChanged) return false;
     if (bcCanon === ccCanon) continue;
-    if (!bChanged || !cChanged) return false;
+    if (!cChanged) return false;
     if (bpCanon === cpCanon) return false;
 
-    const bothPrevRecords = isRecord(bp) && isRecord(cp);
-    const bothCurrRecords = isRecord(bc) && isRecord(cc);
-    if (
-      (bothPrevRecords || bothCurrRecords) &&
-      (bp === undefined || isRecord(bp)) &&
-      (bc === undefined || isRecord(bc)) &&
-      (cp === undefined || isRecord(cp)) &&
-      (cc === undefined || isRecord(cc))
-    ) {
-      if (objectTransitionsMatch(bp ?? {}, bc ?? {}, cp ?? {}, cc ?? {})) continue;
+    if (isRecord(bp) && isRecord(bc) && isRecord(cp) && isRecord(cc)) {
+      if (objectTransitionsMatch(bp, bc, cp, cc)) continue;
       return false;
     }
 
@@ -264,10 +262,11 @@ function objectTransitionsMatch(
       continue;
     }
 
-    const bArr = arrayMultisetDelta(bp, bc);
-    const cArr = arrayMultisetDelta(cp, cc);
-    if (bArr && cArr && canonical(bArr) === canonical(cArr)) {
-      continue;
+    const bArr = arrayTransitionOp(bp, bc);
+    const cArr = arrayTransitionOp(cp, cc);
+    if (bArr && cArr) {
+      const cSet = new Set(cArr.map(canonical));
+      if (bArr.some((op) => cSet.has(canonical(op)))) continue;
     }
 
     return false;
@@ -281,14 +280,31 @@ function objectTransitionsMatch(
  * the step changed the state at all.
  */
 function stateTransitionMatches(bPrev: unknown, bCurr: unknown, cPrev: unknown, cCurr: unknown): boolean {
+  const bChanged = canonical(bCurr) !== canonical(bPrev);
+  const cChanged = canonical(cCurr) !== canonical(cPrev);
+  if (bCurr === undefined && cCurr === undefined) {
+    return bChanged || !cChanged;
+  }
   const bpo = asJsonObject(bPrev);
   const bco = asJsonObject(bCurr);
   const cpo = asJsonObject(cPrev);
   const cco = asJsonObject(cCurr);
-  if (bpo && bco && cpo && cco && bpo.rep === bco.rep && bpo.rep === cpo.rep && bpo.rep === cco.rep) {
-    return objectTransitionsMatch(bpo.obj, bco.obj, cpo.obj, cco.obj);
+  if (bpo || bco || cpo || cco) {
+    return Boolean(
+      bpo &&
+        bco &&
+        cpo &&
+        cco &&
+        bpo.rep === bco.rep &&
+        bpo.rep === cpo.rep &&
+        bpo.rep === cco.rep &&
+        objectTransitionsMatch(bpo.obj, bco.obj, cpo.obj, cco.obj),
+    );
   }
-  return (canonical(bCurr) !== canonical(bPrev)) === (canonical(cCurr) !== canonical(cPrev));
+  if (canonical(bCurr) === canonical(cCurr)) {
+    return bChanged || !cChanged;
+  }
+  return bChanged === cChanged;
 }
 
 /**
@@ -339,11 +355,27 @@ export function compareHarnessRuns(
       record(stepKey, b.op, "<op>", b.seed, b.step, b.op, c.op);
       continue;
     }
-    for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
+    const initialCarried = carriedBySeed.get(b.seed);
+    const obsNames = new Set([
+      ...Object.keys(b.obs),
+      ...Object.keys(c.obs),
+      ...(initialCarried ? initialCarried.keys() : []),
+    ]);
+    for (const name of obsNames) {
       const carried = carriedBySeed.get(b.seed);
       const bv = ownObs(b.obs, name);
       const cv = ownObs(c.obs, name);
       if (canonical(bv) === canonical(cv)) {
+        if (carried?.has(name) && !isAllowed(allowed, name, b.op)) {
+          const prev = carried.get(name)!;
+          carried.delete(name);
+          if (!stateTransitionMatches(prev.base, bv, prev.cand, cv)) {
+            record(stepKey, b.op, name, b.seed, b.step, bv, cv);
+          } else {
+            maskedCount++;
+          }
+          continue;
+        }
         carried?.delete(name); // states converged again: a later divergence is new
         continue;
       }

@@ -113,4 +113,72 @@ test("carried state checks per-step transitions for JSON objects and opaque valu
       .flatMap((s) => s.variants.flatMap((v) => v.steps.map((st) => `${s.signature}@${st}`)))
       .sort(),
   ).toEqual(["add -> state.raw@5:4", "usage -> state.raw@5:5"]);
+
+  // Edge cases from review:
+  // seed 6: equal final value where only candidate mutated (usage restores old value while base stayed unchanged) -> caught.
+  // seed 7: observation absent on both sides clears carry -> later divergence caught.
+  // seed 8: malformed JSON string on candidate vs JSON object string on base -> caught.
+  // seed 9: nested parent key removal vs empty object -> caught.
+  // seed 10: reverse on both arrays matches; append vs prepend is caught.
+  // seed 11: opposite-sign tiny numeric deltas (+1e-10 vs -1e-10) -> caught.
+  const edgeCases = compareHarnessRuns(
+    [
+      step(6, 0, "add", { "state.tally": { a: 1 } }),
+      step(6, 1, "clear", { "state.tally": { a: 1 } }),
+      step(6, 2, "usage", { "state.tally": { a: 1 } }),
+      step(7, 0, "add", { "state.tally": { a: 1 } }),
+      step(7, 1, "clear", { "state.tally": { a: 1 } }),
+      step(7, 2, "drop", {}),
+      step(7, 3, "usage", { "state.tally": { a: 1 } }),
+      step(8, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(8, 1, "clear", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(8, 2, "add", { "state.json": JSON.stringify({ a: 1, b: 1 }) }),
+      step(9, 0, "add", { "state.tally": { group: { a: 1, b: 1 } } }),
+      step(9, 1, "clear", { "state.tally": { group: { a: 1, b: 1 } } }),
+      step(9, 2, "prune", { "state.tally": {} }),
+      step(10, 0, "add", { "state.tally": { items: ["a", "b", "c"] } }),
+      step(10, 1, "clear", { "state.tally": { items: ["a", "b", "c"] } }),
+      step(10, 2, "reverse", { "state.tally": { items: ["c", "b", "a"] } }),
+      step(10, 3, "push", { "state.tally": { items: ["c", "b", "a", "d"] } }),
+      step(11, 0, "add", { "state.tally": { x: 1 } }),
+      step(11, 1, "clear", { "state.tally": { x: 1 } }),
+      step(11, 2, "nudge", { "state.tally": { x: 1 + 1e-10 } }),
+    ],
+    [
+      step(6, 0, "add", { "state.tally": { a: 1 } }),
+      step(6, 1, "clear", { "state.tally": {} }),
+      step(6, 2, "usage", { "state.tally": { a: 1 } }),
+      step(7, 0, "add", { "state.tally": { a: 1 } }),
+      step(7, 1, "clear", { "state.tally": {} }),
+      step(7, 2, "drop", {}),
+      step(7, 3, "usage", { "state.tally": { a: 2 } }),
+      step(8, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(8, 1, "clear", { "state.json": JSON.stringify({}) }),
+      step(8, 2, "add", { "state.json": "{bad" }),
+      step(9, 0, "add", { "state.tally": { group: { a: 1, b: 1 } } }),
+      step(9, 1, "clear", { "state.tally": { group: { b: 1 } } }),
+      step(9, 2, "prune", { "state.tally": { group: {} } }),
+      step(10, 0, "add", { "state.tally": { items: ["a", "b", "c"] } }),
+      step(10, 1, "clear", { "state.tally": { items: ["b", "c"] } }),
+      step(10, 2, "reverse", { "state.tally": { items: ["c", "b"] } }),
+      step(10, 3, "push", { "state.tally": { items: ["d", "c", "b"] } }),
+      step(11, 0, "add", { "state.tally": { x: 1 } }),
+      step(11, 1, "clear", { "state.tally": { x: 0 } }),
+      step(11, 2, "nudge", { "state.tally": { x: -1e-10 } }),
+    ],
+    allowed,
+  );
+  expect(edgeCases.diffCount).toBe(6);
+  expect(
+    edgeCases.signatures
+      .flatMap((s) => s.variants.flatMap((v) => v.steps.map((st) => `${s.signature}@${st}`)))
+      .sort(),
+  ).toEqual([
+    "add -> state.json@8:2",
+    "nudge -> state.tally@11:2",
+    "prune -> state.tally@9:2",
+    "push -> state.tally@10:3",
+    "usage -> state.tally@6:2",
+    "usage -> state.tally@7:3",
+  ]);
 });
