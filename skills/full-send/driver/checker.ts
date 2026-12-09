@@ -2837,7 +2837,16 @@ export async function reconcileAllPendingCappedCheckers(
   if (!cur) return;
   for (const [cid, rec] of Object.entries(cur.checkers)) {
     if (rec.status === "capped" && !rec.cleanedUp && (!rec.interrupted || Boolean(rec.projectId || rec.checkoutDir))) {
-      await reconcileCappedChecker(client, journalPath, runId, cid, scheduleTimer);
+      try {
+        await reconcileCappedChecker(client, journalPath, runId, cid, scheduleTimer);
+      } catch (err) {
+        // Issue #88: first forbidden-tool detection cleans up here and defers to runChecker's single fresh-thread retry;
+        // a second detection (:forbidden-retry-2) still stops the run with checker_forbidden_tool.
+        if (err instanceof CheckerForbiddenToolError && !isForbiddenRetryCid(cid)) {
+          continue;
+        }
+        throw err;
+      }
     }
   }
 }
