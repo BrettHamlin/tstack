@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { compareHarnessRuns } from "./harness.ts";
+import { compareHarnessRuns, formatHarnessFeedback, formatHarnessVariantArbiterInstructions } from "./harness.ts";
 
 test("an allowed state change is not reported again on later steps of the same seed", () => {
   const step = (seed: number, n: number, op: string, tally: string, exit = 0) => ({ seed, step: n, op, obs: { "state.tally": tally, exit_code: exit } });
@@ -181,4 +181,136 @@ test("carried state checks per-step transitions for JSON objects and opaque valu
     "usage -> state.tally@6:2",
     "usage -> state.tally@7:3",
   ]);
+
+  // Round-2 review blockers:
+  // seed 12: nested object rewrite on untouched key `b` when parent converges -> caught.
+  // seed 13: append vs prepend converging to the same array -> caught.
+  // seed 14: opposite numeric deltas (+1 vs -1) converging to the same number -> caught.
+  // seed 15: opaque "old" -> "new" vs "new" -> "new" (no-op converging to non-empty value) -> caught.
+  const convergingWrong = compareHarnessRuns(
+    [
+      step(12, 0, "add", { "state.tally": { group: { a: 1, b: 1 } } }),
+      step(12, 1, "clear", { "state.tally": { group: { a: 1, b: 1 } } }),
+      step(12, 2, "inc-a", { "state.tally": { group: { a: 2, b: 1 } } }),
+      step(13, 0, "add", { "state.tally": { items: ["a"] } }),
+      step(13, 1, "clear", { "state.tally": { items: ["a"] } }),
+      step(13, 2, "push", { "state.tally": { items: ["a", "b"] } }),
+      step(14, 0, "add", { "state.tally": { x: 0 } }),
+      step(14, 1, "clear", { "state.tally": { x: 0 } }),
+      step(14, 2, "inc", { "state.tally": { x: 1 } }),
+      step(15, 0, "add", { "state.raw": "old" }),
+      step(15, 1, "clear", { "state.raw": "old" }),
+      step(15, 2, "write", { "state.raw": "new" }),
+    ],
+    [
+      step(12, 0, "add", { "state.tally": { group: { a: 1, b: 1 } } }),
+      step(12, 1, "clear", { "state.tally": { group: { a: 1, b: 2 } } }),
+      step(12, 2, "inc-a", { "state.tally": { group: { a: 2, b: 1 } } }),
+      step(13, 0, "add", { "state.tally": { items: ["a"] } }),
+      step(13, 1, "clear", { "state.tally": { items: ["b"] } }),
+      step(13, 2, "push", { "state.tally": { items: ["a", "b"] } }),
+      step(14, 0, "add", { "state.tally": { x: 0 } }),
+      step(14, 1, "clear", { "state.tally": { x: 2 } }),
+      step(14, 2, "inc", { "state.tally": { x: 1 } }),
+      step(15, 0, "add", { "state.raw": "old" }),
+      step(15, 1, "clear", { "state.raw": "new" }),
+      step(15, 2, "write", { "state.raw": "new" }),
+    ],
+    allowed,
+  );
+  expect(convergingWrong.diffCount).toBe(4);
+  expect(
+    convergingWrong.signatures
+      .flatMap((s) => s.variants.flatMap((v) => v.steps.map((st) => `${s.signature}@${st}`)))
+      .sort(),
+  ).toEqual([
+    "inc -> state.tally@14:2",
+    "inc-a -> state.tally@12:2",
+    "push -> state.tally@13:2",
+    "write -> state.raw@15:2",
+  ]);
+
+  // Allowed file deletion (`cPrev = undefined`) followed by read-only `usage` and recreating `add b` passes;
+  // a broken `add c` leaving the file absent or corrupting it to malformed JSON is caught.
+  const fileDeletion = compareHarnessRuns(
+    [
+      step(16, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(16, 1, "clear", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(16, 2, "usage", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(16, 3, "add", { "state.json": JSON.stringify({ a: 1, b: 1 }) }),
+      step(17, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(17, 1, "clear", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(17, 2, "add", { "state.json": JSON.stringify({ a: 1, b: 1 }) }),
+      step(18, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(18, 1, "clear", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(18, 2, "add", { "state.json": JSON.stringify({ a: 1, b: 1 }) }),
+    ],
+    [
+      step(16, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(16, 1, "clear", {}),
+      step(16, 2, "usage", {}),
+      step(16, 3, "add", { "state.json": JSON.stringify({ b: 1 }) }),
+      step(17, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(17, 1, "clear", {}),
+      step(17, 2, "add", {}),
+      step(18, 0, "add", { "state.json": JSON.stringify({ a: 1 }) }),
+      step(18, 1, "clear", {}),
+      step(18, 2, "add", { "state.json": "{bad" }),
+    ],
+    allowed,
+  );
+  expect(fileDeletion.diffCount).toBe(2);
+  expect(
+    fileDeletion.signatures
+      .flatMap((s) => s.variants.flatMap((v) => v.steps.map((st) => `${s.signature}@${st}`)))
+      .sort(),
+  ).toEqual(["add -> state.json@17:2", "add -> state.json@18:2"]);
+
+  // Distinct carried transitions ending at the same value ({x:2} -> {x:1} vs {x:3} -> {x:1}) produce distinct
+  // variant keys so an exemption for the first does not mask the second, and both endpoints appear in prompts/feedback.
+  const baseTrans = [
+    step(19, 0, "add", { "state.tally": { x: 0 } }),
+    step(19, 1, "clear", { "state.tally": { x: 0 } }),
+    step(19, 2, "inc", { "state.tally": { x: 1 } }),
+  ];
+  const candTransA = [
+    step(19, 0, "add", { "state.tally": { x: 0 } }),
+    step(19, 1, "clear", { "state.tally": { x: 2 } }),
+    step(19, 2, "inc", { "state.tally": { x: 1 } }),
+  ];
+  const candTransB = [
+    step(19, 0, "add", { "state.tally": { x: 0 } }),
+    step(19, 1, "clear", { "state.tally": { x: 3 } }),
+    step(19, 2, "inc", { "state.tally": { x: 1 } }),
+  ];
+  const cmpA = compareHarnessRuns(baseTrans, candTransA, allowed);
+  const cmpB = compareHarnessRuns(baseTrans, candTransB, allowed);
+  const varA = cmpA.signatures[0]!.variants[0]!;
+  const varB = cmpB.signatures[0]!.variants[0]!;
+  expect(varA.key).not.toBe(varB.key);
+  expect(varA.basePrev).toEqual({ x: 0 });
+  expect(varA.candidatePrev).toEqual({ x: 2 });
+  expect(varB.candidatePrev).toEqual({ x: 3 });
+
+  const exemptA = new Map([[varA.key, new Set(varA.steps)]]);
+  expect(compareHarnessRuns(baseTrans, candTransA, allowed, exemptA).diffCount).toBe(0);
+  expect(compareHarnessRuns(baseTrans, candTransB, allowed, exemptA).diffCount).toBe(1);
+
+  const feedbackA = formatHarnessFeedback("deadbeef", cmpA);
+  expect(feedbackA).toContain('base: {"x":0} -> {"x":1}');
+  expect(feedbackA).toContain('yours: {"x":2} -> {"x":1}');
+  const arbiterPrompt = formatHarnessVariantArbiterInstructions([
+    {
+      id: "v1",
+      signature: varA.signature,
+      op: varA.op,
+      obs: varA.obs,
+      base: { present: varA.basePresent, value: varA.base },
+      candidate: { present: varA.candidatePresent, value: varA.candidate },
+      basePrev: { present: varA.basePrevPresent!, value: varA.basePrev },
+      candidatePrev: { present: varA.candidatePrevPresent!, value: varA.candidatePrev },
+    },
+  ]);
+  expect(arbiterPrompt).toContain('{"present":true,"value":{"x":0}} -> {"present":true,"value":{"x":1}}');
+  expect(arbiterPrompt).toContain('{"present":true,"value":{"x":2}} -> {"present":true,"value":{"x":1}}');
 });
