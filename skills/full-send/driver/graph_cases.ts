@@ -533,7 +533,7 @@ export function runGraphCases(): void {
         provider: "claudeAgent",
         model: "claude-fable-5-2",
         family: "anthropic",
-        options: [{ id: "effort", value: "low" }],
+        options: [{ id: "effort", value: "high" }],
         timeoutMs: 300_000,
         maxRounds: 2,
         softCapRatio: 0.75,

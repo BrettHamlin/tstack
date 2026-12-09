@@ -82,7 +82,7 @@
       "model": "claude-fable-5-2",
       "family": "anthropic",
       "options": [
-        { "id": "effort", "value": "low" }
+        { "id": "effort", "value": "high" }
       ],
       "timeoutMs": 300000,
       "maxRounds": 2,
