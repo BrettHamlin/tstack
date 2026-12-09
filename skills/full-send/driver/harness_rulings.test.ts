@@ -235,18 +235,36 @@ test("differences with the same output but different step inputs are ruled per i
   expect(manyB.kind).toBe("passed");
   expect(manyRun.arbiterCalls.length).toBe(2);
 
-  // Six distinct output transitions still exceed HARNESS_MAX_RULED_VARIANTS and are not exemptible.
+  // Six distinct output transitions still exceed HARNESS_MAX_RULED_VARIANTS and skip arbitration end-to-end.
   const sixOutBase = Array.from({ length: 6 }, (_, i) => ({ seed: 1, step: i, op: "rename", input: ["rename", `k${i}`, `k${i}`], obs: { exit: 2 } }));
   const sixOutCand = Array.from({ length: 6 }, (_, i) => ({ seed: 1, step: i, op: "rename", input: ["rename", `k${i}`, `k${i}`], obs: { exit: i + 10 } }));
   const sixOutCmp = harness.compareHarnessRuns(sixOutBase, sixOutCand, []);
   expect(sixOutCmp.signatures[0]!.outputVariantCount).toBe(6);
   expect(sixOutCmp.signatures[0]!.variantCount).toBe(6);
+  const SIX_OUT_HARNESS = [
+    ". ./app.sh",
+    `for i in 0 1 2 3 4 5; do`,
+    `  if [ "$MODE" = "base" ]; then code=2; else code=$((i + 10)); fi`,
+    `  printf '{"seed":1,"step":%d,"op":"rename","input":["rename","k%d","k%d"],"obs":{"exit":%d}}\n' "$i" "$i" "$i" "$code"`,
+    `done`,
+  ].join("\n");
+  const sixOutRepo = repoWithCommits([{ "app.sh": 'MODE="base"\n' }, { "app.sh": 'MODE="cand"\n' }]);
+  const sixOutRun = harnessRun(SIX_OUT_HARNESS, [], RENAME_REQUEST);
+  const sixOutRes = await sixOutRun.check(sixOutRepo.repo, sixOutRepo.shas[0]!, sixOutRepo.shas[1]!, () => ({
+    allow: true,
+    request_quote: "Allow self-rename: renaming a key to itself exits 0 as a no-op.",
+    reason: "should never be called",
+  }));
+  expect(sixOutRes.kind).toBe("fix");
+  expect(sixOutRun.arbiterCalls.length).toBe(0);
 
   // Finding 2: unsafe precision-losing integers in `input` are rejected; safe integers, normal floats, and string-encoded big ints pass.
   expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":9007199254740992,"obs":{"exit":0}}\n')).toThrow(/precision/i);
   expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":[9007199254740993],"obs":{"exit":0}}\n')).toThrow(/precision/i);
   expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":{"id":-9007199254740993},"obs":{"exit":0}}\n')).toThrow(/precision/i);
   expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":1.0000000000000000001,"obs":{"exit":0}}\n')).toThrow(/precision/i);
+  expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":-0,"obs":{"exit":0}}\n')).toThrow(/signed zero/i);
+  expect(() => harness.parseHarnessOutput('{"seed":1,"step":0,"op":"rename","input":[-0.0],"obs":{"exit":0}}\n')).toThrow(/signed zero/i);
   const safeParsed = harness.parseHarnessOutput(
     '{"seed":1,"step":0,"op":"rename","input":[0,-42,9007199254740991,-9007199254740991,1.5,"9007199254740993"],"obs":{"exit":0}}\n',
   );

@@ -123,6 +123,7 @@ function normalizeDecimalLiteral(raw: string): string | null {
 
 function isLossyJsonNumber(source: string | undefined, value: number): boolean {
   if (!Number.isFinite(value)) return true;
+  if (Object.is(value, -0)) return true;
   // Integers outside the safe IEEE-754 range (including 2^53 = 9007199254740992) cannot keep adjacent integers distinct.
   if (Number.isInteger(value) && !Number.isSafeInteger(value)) return true;
   if (source === undefined) return false;
@@ -178,7 +179,7 @@ export function parseHarnessOutput(stdout: string, opts: { readonly requireInput
       throw new Error(`harness output line ${idx + 1} must include "input" (the step's command/arguments/input): {"seed":int,"step":int,"op":string,"input":<json>,"obs":object}`);
     }
     if (hasInput && lossyProps.get(parsed)?.has("input")) {
-      throw new Error(`harness output line ${idx + 1} input contains a number that loses precision in JSON; encode large integers as strings`);
+      throw new Error(`harness output line ${idx + 1} input contains a number that loses precision or signed zero (-0) in JSON; encode large integers and signed zeros as strings`);
     }
     const key = `${parsed.seed}:${parsed.step}`;
     if (seen.has(key)) throw new Error(`harness output repeats seed ${parsed.seed} step ${parsed.step}`);
