@@ -541,8 +541,10 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       expect(cleanLaunches).toHaveLength(2);
       const firstMsg = String(cleanLaunches[0]!.args.message ?? "");
       const retryMsg = String(cleanLaunches[1]!.args.message ?? "");
-      expect(firstMsg).not.toMatch(/never call.*t3_\*.*orchestration/i);
-      expect(retryMsg).toMatch(/never call.*t3_\*.*orchestration/i);
+      const expectedReminder =
+        "Never call `t3_*` or orchestration tools (except `t3_submit_output` to submit your final answer).";
+      expect(firstMsg).not.toContain(expectedReminder);
+      expect(retryMsg).toBe(`${firstMsg}\n\n${expectedReminder}`);
       expect(cleanLaunches[0]!.args.clientRequestId).toBe(cleanCid);
       expect(cleanLaunches[1]!.args.clientRequestId).toBe(`${cleanCid}:forbidden-retry-2`);
       expect(cleanLaunches[0]!.args.projectId).not.toBe(cleanLaunches[1]!.args.projectId);
