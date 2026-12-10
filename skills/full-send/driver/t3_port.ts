@@ -73,6 +73,7 @@ export interface T3ThreadLaunchReply {
   readonly projectId?: string;
   readonly link?: string;
   readonly deduplicated?: boolean;
+  readonly worktreePath?: string;
 }
 
 export interface T3ThreadSendReply {
@@ -121,6 +122,7 @@ export interface T3ThreadSummary {
   readonly executedModel?: string;
   readonly servedModel?: string;
   readonly link?: string;
+  readonly worktreePath?: string;
 }
 
 export interface T3ThreadItem {
@@ -472,6 +474,7 @@ export function parseThreadLaunchReply(raw: unknown): T3ThreadLaunchReply {
     projectId: readTrimmed(raw.projectId),
     link: readString(raw.link),
     deduplicated: readBool(raw.deduplicated),
+    worktreePath: readTrimmed(raw.worktreePath),
   });
 }
 
@@ -726,6 +729,7 @@ export function parseThreadReadReply(raw: unknown): T3ThreadReadReply {
         executedModel: readTrimmed(nested.executedModel),
         servedModel: readTrimmed(nested.servedModel),
         link: readString(nested.link),
+        worktreePath: readTrimmed(nested.worktreePath),
       })
     : undefined;
 
