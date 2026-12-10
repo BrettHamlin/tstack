@@ -24,7 +24,8 @@ Some skills call others. Install the ones they need too:
 
 - `full-send` uses `sol-loop` (with a reviewer from another family, such as a
   `council` member, when the author is a GPT model), `file-pr`, and
-  `babysit-pr`, and b-stack's `test-integrity`, `checkpoints` and
+  `babysit-pr`, and [b-stack](https://github.com/mipmap-ai/b-stack)'s
+  `answer-key`, `test-integrity`, `checkpoints` (with `fingerprint`), and
   `correction-loop`.
 - `full-stop` uses `full-send`.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
@@ -33,36 +34,58 @@ Some skills call others. Install the ones they need too:
 
 ## Install
 
+Clone `tstack` alongside [b-stack](https://github.com/mipmap-ai/b-stack) and
+symlink every skill folder into `~/.claude/skills` and `~/.codex/skills` so
+`git pull` keeps them up to date:
+
 ```bash
-git clone https://github.com/t3dotgg/tstack
-cp -R tstack/skills/* ~/.claude/skills/   # Claude Code
-cp -R tstack/skills/* ~/.codex/skills/    # Codex
+git clone https://github.com/BrettHamlin/tstack
+git clone https://github.com/mipmap-ai/b-stack
+(cd tstack && bun install --frozen-lockfile)
+
+mkdir -p ~/.claude/skills ~/.codex/skills
+for skill_md in "$PWD"/tstack/skills/*/SKILL.md "$PWD"/b-stack/skills/*/SKILL.md; do
+  skill_dir="$(dirname "$skill_md")"
+  ln -sfn "$skill_dir" ~/.claude/skills/
+  ln -sfn "$skill_dir" ~/.codex/skills/
+done
 ```
 
 ## Requirements
 
 - An authenticated [GitHub CLI](https://cli.github.com) (`gh`).
-- `python3` for `babysit-pr`'s `pr-wait` script and `full-send`'s merge gate
-  (`skills/full-send/scripts/gate`).
-- For `full-send`: b-stack's `test-integrity` skill in the same skills folder
-  as `full-send` (or in `~/.claude`, `~/.codex` or `~/.agents` skills), or
-  `TSTACK_TEST_INTEGRITY_SCAN` set to its `scan.py`. In a repo that tracks a
-  `checkpoints.json`, the merge gate also needs b-stack's `checkpoints` skill
-  in the same places, or `TSTACK_CHECKPOINTS_AUDIT` set to its `audit.py`.
+- `python3` (3.11+) for `babysit-pr`'s `pr-wait` script, `full-send`'s merge
+  gate (`skills/full-send/scripts/gate`), and `b-stack`'s skill scripts.
+- [Bun](https://bun.sh) (1.4+) for `full-send`'s driver
+  (`skills/full-send/scripts/fullsend`), typechecking, and driver tests.
+- For `full-send`: [b-stack](https://github.com/mipmap-ai/b-stack)'s
+  `test-integrity` and `answer-key` skills in the same skills folder as
+  `full-send` (or in `~/.claude`, `~/.codex` or `~/.agents` skills), or
+  `TSTACK_TEST_INTEGRITY_SCAN` and `TSTACK_ANSWER_KEY_TOOL` set to `scan.py`
+  and `keytool.py`. In a repo that tracks a `checkpoints.json`, the merge gate
+  also needs b-stack's `checkpoints` skill in the same places, or
+  `TSTACK_CHECKPOINTS_AUDIT` set to its `audit.py`.
   A contract can list `sweep_paths` (repo-root paths; a trailing `/` covers a
   folder) so the gate asks for a sweep only when a PR changes the contract or
   one of those paths. Without the key, every PR needs the sweep. The
   `full-send` skill's sweep step has the details.
   Install b-stack's `fingerprint` skill side by side with `checkpoints`:
   `audit.py` loads `../fingerprint/fingerprint.py`.
-- `council` and `sol-loop` need subagents on other providers' models. T3 Code
-  does this with `delegate_task`. Otherwise you need a harness that can run
-  those models.
+- `full-send`, `council`, and `sol-loop` need subagents on other providers'
+  models. T3 Code does this over MCP (`delegate_task` / thread orchestration).
+  Otherwise you need a harness that can run those models.
 
 ## Tests
 
-`python3 -m unittest discover -s tests` and `python3 skills/full-send/selftest.py`.
-CI runs both.
+```bash
+python3 -m unittest discover -s tests
+python3 skills/full-send/selftest.py
+bun run typecheck
+bun test skills/full-send/driver/
+./skills/full-send/scripts/replay-canary
+```
+
+CI runs all five.
 
 ## Make them yours
 
