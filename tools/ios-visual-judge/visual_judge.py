@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
 """Universal iOS Visual Diff & Layout Audit CLI.
 
-Capabilities:
-1. `diff`: Deterministic pixel + perceptual (YIQ/luminance) diff between two PNGs
-   (before/after or rendered vs Figma), optional diff-highlight PNG output, and
-   structured VLM review prompt + JSON schema generation.
-2. `audit-layout`: Deterministic layout-audit parser for SwiftUI/UIKit
-   accessibility and view-hierarchy JSON dumps (overlapping interactive frames,
-   zero-size interactive elements, out-of-bounds clipping, missing accessibility
-   labels).
-3. `vlm-prompt`: Emits the structured VLM judge prompt + JSON schema for a
-   before/after or Figma comparison pair.
+Exit codes:
+- 0: Gate passed (or prompt emitted successfully)
+- 1: Visual diff or layout audit gate failed
+- 2: Runtime, I/O, PNG decode, or JSON parse error (emits structured JSON error)
 """
 
 from __future__ import annotations
@@ -18,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -172,7 +167,6 @@ def compare_images(
     abs_err_sum = 0.0
     sq_err_sum = 0.0
 
-    # Pixels outside the overlapping region count as changed.
     outside_pixels = total_pixels - (width * height)
     changed += outside_pixels
     perceptual_changed += outside_pixels
@@ -201,7 +195,10 @@ def compare_images(
             if is_changed:
                 changed += 1
 
-            is_perceptual = _yiq_delta(r1, g1, b1, r2, g2, b2) > perceptual_threshold or da > pixel_threshold
+            is_perceptual = (
+                _yiq_delta(r1, g1, b1, r2, g2, b2) > perceptual_threshold
+                or da > pixel_threshold
+            )
             if is_perceptual:
                 perceptual_changed += 1
 
@@ -218,7 +215,6 @@ def compare_images(
                     diff_buf[di + 2] = 0
                     diff_buf[di + 3] = 255
                 else:
-                    # Dimmed grayscale of candidate for context
                     gray = int((r2 * 0.299 + g2 * 0.587 + b2 * 0.114) * 0.45)
                     diff_buf[di] = gray
                     diff_buf[di + 1] = gray
@@ -346,6 +342,22 @@ INTERACTIVE_ROLES = {
     "uislider",
 }
 
+SCROLL_CONTAINER_ROLES = {
+    "scrollview",
+    "uiscrollview",
+    "table",
+    "tableview",
+    "uitableview",
+    "collectionview",
+    "uicollectionview",
+    "list",
+}
+
+_XCUITEST_FRAME_RE = re.compile(
+    r"^\{\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\}\s*,\s*"
+    r"\{\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\}\s*\}$"
+)
+
 
 @dataclass(frozen=True)
 class LayoutIssue:
@@ -358,6 +370,16 @@ class LayoutIssue:
 
 
 def _parse_frame(raw: Any) -> dict[str, float] | None:
+    if isinstance(raw, str):
+        m = _XCUITEST_FRAME_RE.match(raw.strip())
+        if m:
+            return {
+                "x": float(m.group(1)),
+                "y": float(m.group(2)),
+                "width": float(m.group(3)),
+                "height": float(m.group(4)),
+            }
+        return None
     if not isinstance(raw, dict):
         return None
     if all(k in raw for k in ("x", "y", "width", "height")):
@@ -380,11 +402,39 @@ def _parse_frame(raw: Any) -> dict[str, float] | None:
     return None
 
 
+def _node_role(node: dict[str, Any]) -> str:
+    return str(
+        node.get("role") or node.get("type") or node.get("className") or ""
+    ).lower()
+
+
+def _is_hidden(node: dict[str, Any]) -> bool:
+    if node.get("hidden") is True or node.get("isHidden") is True:
+        return True
+    for key in ("alpha", "opacity"):
+        val = node.get(key)
+        if isinstance(val, (int, float)) and val <= 0.0:
+            return True
+    return False
+
+
+def _is_scroll_container(node: dict[str, Any]) -> bool:
+    if node.get("isScrollContainer") is True:
+        return True
+    role = _node_role(node)
+    return role in SCROLL_CONTAINER_ROLES or any(
+        token in role for token in ("scrollview", "tableview", "collectionview")
+    )
+
+
+def _clips_to_bounds(node: dict[str, Any]) -> bool:
+    return node.get("clipsToBounds") is True or node.get("clipped") is True
+
+
 def _is_interactive(node: dict[str, Any]) -> bool:
     if node.get("isInteractive") is True or node.get("interactive") is True:
         return True
-    role = str(node.get("role") or node.get("type") or node.get("className") or "").lower()
-    if role in INTERACTIVE_ROLES:
+    if _node_role(node) in INTERACTIVE_ROLES:
         return True
     traits = node.get("traits") or node.get("accessibilityTraits") or []
     if isinstance(traits, list):
@@ -404,7 +454,9 @@ def _node_id(node: dict[str, Any], path: str) -> str:
     )
 
 
-def _frames_overlap(a: dict[str, float], b: dict[str, float], min_overlap_px: float = 2.0) -> bool:
+def _frames_overlap(
+    a: dict[str, float], b: dict[str, float], min_overlap_px: float = 2.0
+) -> bool:
     ax1, ay1 = a["x"], a["y"]
     ax2, ay2 = ax1 + a["width"], ay1 + a["height"]
     bx1, by1 = b["x"], b["y"]
@@ -414,26 +466,56 @@ def _frames_overlap(a: dict[str, float], b: dict[str, float], min_overlap_px: fl
     return ox > min_overlap_px and oy > min_overlap_px
 
 
+def _is_outside(
+    frame: dict[str, float], bounds: dict[str, float], tolerance: float
+) -> bool:
+    return (
+        frame["x"] < bounds["x"] - tolerance
+        or frame["y"] < bounds["y"] - tolerance
+        or frame["x"] + frame["width"] > bounds["x"] + bounds["width"] + tolerance
+        or frame["y"] + frame["height"] > bounds["y"] + bounds["height"] + tolerance
+    )
+
+
+def _is_ancestor_or_descendant(path_a: str, path_b: str) -> bool:
+    return path_a.startswith(path_b + ".") or path_b.startswith(path_a + ".")
+
+
 def audit_layout_tree(
     root: dict[str, Any],
     viewport: dict[str, float] | None = None,
     clip_tolerance: float = 1.0,
 ) -> dict[str, Any]:
     """Audit a SwiftUI/UIKit accessibility or view-hierarchy JSON tree."""
+    if not isinstance(root, dict):
+        raise ValueError("Layout hierarchy root must be a JSON object")
+
     issues: list[LayoutIssue] = []
     node_count = 0
+    frames_parsed = 0
+    interactive_count = 0
+    visible_interactive: list[tuple[str, str, dict[str, float]]] = []
 
     root_frame = _parse_frame(root.get("frame") or root.get("bounds"))
     screen_bounds = viewport or root_frame
 
-    def walk(node: dict[str, Any], path: str, parent_frame: dict[str, float] | None) -> None:
-        nonlocal node_count
-        if node.get("hidden") is True or node.get("isHidden") is True:
+    def walk(
+        node: dict[str, Any],
+        path: str,
+        in_scroll_container: bool,
+        clipping_bounds: dict[str, float] | None,
+    ) -> None:
+        nonlocal node_count, frames_parsed, interactive_count
+        if _is_hidden(node):
             return
         node_count += 1
         nid = _node_id(node, path)
         frame = _parse_frame(node.get("frame") or node.get("bounds"))
+        if frame is not None:
+            frames_parsed += 1
         interactive = _is_interactive(node)
+        if interactive:
+            interactive_count += 1
 
         # 1. Zero-size interactive element
         if interactive and frame is not None:
@@ -443,10 +525,15 @@ def audit_layout_tree(
                         rule="zero_size_interactive",
                         severity="blocker",
                         node_id=nid,
-                        message=f"Interactive element '{nid}' has zero or negative size ({frame['width']}x{frame['height']}).",
+                        message=(
+                            f"Interactive element '{nid}' has zero or negative size "
+                            f"({frame['width']}x{frame['height']})."
+                        ),
                         frame=frame,
                     )
                 )
+            else:
+                visible_interactive.append((path, nid, frame))
 
         # 2. Missing accessibility label on interactive element
         if interactive:
@@ -467,16 +554,24 @@ def audit_layout_tree(
                     )
                 )
 
-        # 3. Out-of-bounds clipping against viewport or clipping parent
+        # 3. Out-of-bounds clipping (skip viewport clipping inside scroll containers;
+        #    respect clipsToBounds ancestors when not scrolling).
         if frame is not None and frame["width"] > 0 and frame["height"] > 0:
-            if screen_bounds is not None:
-                if (
-                    frame["x"] < screen_bounds["x"] - clip_tolerance
-                    or frame["y"] < screen_bounds["y"] - clip_tolerance
-                    or frame["x"] + frame["width"]
-                    > screen_bounds["x"] + screen_bounds["width"] + clip_tolerance
-                    or frame["y"] + frame["height"]
-                    > screen_bounds["y"] + screen_bounds["height"] + clip_tolerance
+            if not in_scroll_container:
+                if clipping_bounds is not None and _is_outside(
+                    frame, clipping_bounds, clip_tolerance
+                ):
+                    issues.append(
+                        LayoutIssue(
+                            rule="out_of_bounds_clipping",
+                            severity="major",
+                            node_id=nid,
+                            message=f"Element '{nid}' extends outside its clipping container bounds.",
+                            frame=frame,
+                        )
+                    )
+                elif screen_bounds is not None and _is_outside(
+                    frame, screen_bounds, clip_tolerance
                 ):
                     issues.append(
                         LayoutIssue(
@@ -492,41 +587,59 @@ def audit_layout_tree(
         if not isinstance(children, list):
             return
 
-        # 4. Overlapping sibling interactive elements
-        sibling_interactive: list[tuple[str, dict[str, float]]] = []
+        next_in_scroll = in_scroll_container or _is_scroll_container(node)
+        next_clip_bounds = (
+            frame
+            if (_clips_to_bounds(node) and frame is not None and not _is_scroll_container(node))
+            else clipping_bounds
+        )
+
         for idx, child in enumerate(children):
             if not isinstance(child, dict):
                 continue
-            if child.get("hidden") is True or child.get("isHidden") is True:
+            walk(child, f"{path}.children[{idx}]", next_in_scroll, next_clip_bounds)
+
+    walk(root, "root", False, None)
+
+    # 4. Global interactive overlap across containers (skipping ancestor/descendant pairs)
+    for i in range(len(visible_interactive)):
+        path_a, id_a, frame_a = visible_interactive[i]
+        for j in range(i + 1, len(visible_interactive)):
+            path_b, id_b, frame_b = visible_interactive[j]
+            if _is_ancestor_or_descendant(path_a, path_b):
                 continue
-            child_path = f"{path}.children[{idx}]"
-            child_frame = _parse_frame(child.get("frame") or child.get("bounds"))
-            if _is_interactive(child) and child_frame is not None:
-                if child_frame["width"] > 0 and child_frame["height"] > 0:
-                    sibling_interactive.append((_node_id(child, child_path), child_frame))
-            walk(child, child_path, frame or parent_frame)
-
-        for i in range(len(sibling_interactive)):
-            id_a, frame_a = sibling_interactive[i]
-            for j in range(i + 1, len(sibling_interactive)):
-                id_b, frame_b = sibling_interactive[j]
-                if _frames_overlap(frame_a, frame_b):
-                    issues.append(
-                        LayoutIssue(
-                            rule="overlapping_frames",
-                            severity="blocker",
-                            node_id=id_a,
-                            other_node_id=id_b,
-                            message=f"Sibling interactive elements '{id_a}' and '{id_b}' overlap.",
-                            frame=frame_a,
-                        )
+            if _frames_overlap(frame_a, frame_b):
+                issues.append(
+                    LayoutIssue(
+                        rule="overlapping_frames",
+                        severity="blocker",
+                        node_id=id_a,
+                        other_node_id=id_b,
+                        message=f"Interactive elements '{id_a}' and '{id_b}' overlap.",
+                        frame=frame_a,
                     )
+                )
 
-    walk(root, "root", root_frame)
+    # 5. Guard against unparseable hierarchies silently passing
+    if node_count > 0 and frames_parsed == 0:
+        issues.append(
+            LayoutIssue(
+                rule="unparseable_hierarchy",
+                severity="blocker",
+                node_id="root",
+                message=(
+                    f"Parsed {node_count} nodes but 0 valid frames; "
+                    "hierarchy dump may use an unsupported frame format."
+                ),
+            )
+        )
+
     blockers = sum(1 for i in issues if i.severity == "blocker")
     return {
         "passed": len(issues) == 0,
         "node_count": node_count,
+        "frames_parsed": frames_parsed,
+        "interactive_count": interactive_count,
         "issue_count": len(issues),
         "blocker_count": blockers,
         "issues": [asdict(i) for i in issues],
@@ -536,6 +649,16 @@ def audit_layout_tree(
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+
+def _emit_error(exc: Exception) -> int:
+    print(
+        json.dumps(
+            {"error": str(exc), "type": type(exc).__name__},
+            indent=2,
+        )
+    )
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -594,54 +717,59 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.command == "diff":
-        b_img = load_png(args.baseline)
-        c_img = load_png(args.candidate)
-        result = compare_images(
-            b_img,
-            c_img,
-            baseline_path=args.baseline,
-            candidate_path=args.candidate,
-            pixel_threshold=args.pixel_threshold,
-            perceptual_threshold=args.perceptual_threshold,
-            max_changed_ratio=args.max_changed_ratio,
-            diff_out_path=args.diff_out,
-        )
-        output: dict[str, Any] = {"diff": asdict(result)}
-        if args.emit_vlm_prompt:
-            output["vlm_review"] = build_vlm_review_payload(
+    try:
+        if args.command == "diff":
+            b_img = load_png(args.baseline)
+            c_img = load_png(args.candidate)
+            result = compare_images(
+                b_img,
+                c_img,
+                baseline_path=args.baseline,
+                candidate_path=args.candidate,
+                pixel_threshold=args.pixel_threshold,
+                perceptual_threshold=args.perceptual_threshold,
+                max_changed_ratio=args.max_changed_ratio,
+                diff_out_path=args.diff_out,
+            )
+            output: dict[str, Any] = {"diff": asdict(result)}
+            if args.emit_vlm_prompt:
+                output["vlm_review"] = build_vlm_review_payload(
+                    baseline_path=args.baseline,
+                    candidate_path=args.candidate,
+                    mode=args.mode,
+                    diff_result=result,
+                    context=args.context,
+                )
+            print(json.dumps(output, indent=2))
+            return 0 if result.passed else 1
+
+        if args.command == "audit-layout":
+            raw = json.loads(Path(args.hierarchy_json).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Layout hierarchy JSON root must be an object")
+            viewport = None
+            if args.viewport_width is not None and args.viewport_height is not None:
+                viewport = {
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": args.viewport_width,
+                    "height": args.viewport_height,
+                }
+            report = audit_layout_tree(raw, viewport=viewport)
+            print(json.dumps(report, indent=2))
+            return 0 if report["passed"] else 1
+
+        if args.command == "vlm-prompt":
+            payload = build_vlm_review_payload(
                 baseline_path=args.baseline,
                 candidate_path=args.candidate,
                 mode=args.mode,
-                diff_result=result,
                 context=args.context,
             )
-        print(json.dumps(output, indent=2))
-        return 0 if result.passed else 1
-
-    if args.command == "audit-layout":
-        raw = json.loads(Path(args.hierarchy_json).read_text(encoding="utf-8"))
-        viewport = None
-        if args.viewport_width is not None and args.viewport_height is not None:
-            viewport = {
-                "x": 0.0,
-                "y": 0.0,
-                "width": args.viewport_width,
-                "height": args.viewport_height,
-            }
-        report = audit_layout_tree(raw, viewport=viewport)
-        print(json.dumps(report, indent=2))
-        return 0 if report["passed"] else 1
-
-    if args.command == "vlm-prompt":
-        payload = build_vlm_review_payload(
-            baseline_path=args.baseline,
-            candidate_path=args.candidate,
-            mode=args.mode,
-            context=args.context,
-        )
-        print(json.dumps(payload, indent=2))
-        return 0
+            print(json.dumps(payload, indent=2))
+            return 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return _emit_error(exc)
 
     return 2
 
