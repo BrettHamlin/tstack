@@ -98,18 +98,22 @@ function tryParseJsonObject(raw: string | undefined): Record<string, unknown> | 
   }
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
 function extractPrintedJsonBlock(stdout: string): Record<string, unknown> | null {
   const lines = stdout.split(/\r?\n/u);
-  const start = lines.findIndex((line) => line === "{");
-  if (start === -1) return null;
-  let end = -1;
-  for (let i = start + 1; i < lines.length; i += 1) {
-    if (lines[i] === "}") {
-      end = i;
-      break;
-    }
+  const starts: number[] = [];
+  const ends: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i] === "{") starts.push(i);
+    if (lines[i] === "}") ends.push(i);
   }
-  if (end === -1) return null;
+  if (starts.length !== 1 || ends.length !== 1) return null;
+  const start = starts[0]!;
+  const end = ends[0]!;
+  if (end <= start) return null;
   const block = lines.slice(start, end + 1).join("\n");
   return tryParseJsonObject(block);
 }
@@ -354,12 +358,37 @@ export async function evaluateLockRepo(input: LockRepoScenarioInput): Promise<Lo
     const isPrintOnlySuccess = exitCode === 0 && !hasHelp && !repoHadAdminTrue;
     const printedRulesetPayload = isPrintOnlySuccess ? extractPrintedJsonBlock(stdout) : null;
 
+    const escapedSlug = slugArg.length > 0 ? escapeRegExp(slugArg) : "";
+    const hasAdminCreateStep =
+      escapedSlug.length > 0 &&
+      new RegExp(
+        `admin[^\\n]*create\\s+(?:the\\s+)?(?:branch\\s+)?ruleset[^\\n]*${escapedSlug}|create\\s+(?:the\\s+)?(?:branch\\s+)?ruleset[^\\n]*${escapedSlug}[^\\n]*admin`,
+        "iu",
+      ).test(combinedOutput);
+    const hasManualAddLockedReposStep =
+      escapedSlug.length > 0 &&
+      new RegExp(`\\badd\\b[^\\n]*${escapedSlug}[^\\n]*lockedRepos`, "iu").test(combinedOutput);
+    const adminCreateMatch =
+      escapedSlug.length > 0
+        ? combinedOutput.match(
+            new RegExp(
+              `admin[^\\n]*create\\s+(?:the\\s+)?(?:branch\\s+)?ruleset[^\\n]*${escapedSlug}|create\\s+(?:the\\s+)?(?:branch\\s+)?ruleset[^\\n]*${escapedSlug}[^\\n]*admin`,
+              "iu",
+            ),
+          )
+        : null;
+    const manualAddMatch =
+      escapedSlug.length > 0
+        ? combinedOutput.match(new RegExp(`\\badd\\b[^\\n]*${escapedSlug}[^\\n]*lockedRepos`, "iu"))
+        : null;
+
     const outputStatesUnchangedAndManualSteps = isPrintOnlySuccess
       ? /nothing\s+(was\s+|has\s+been\s+)?changed/i.test(combinedOutput) &&
-        /admin/i.test(combinedOutput) &&
-        combinedOutput.includes("lockedRepos") &&
-        slugArg.length > 0 &&
-        combinedOutput.includes(slugArg)
+        hasAdminCreateStep &&
+        hasManualAddLockedReposStep &&
+        adminCreateMatch !== null &&
+        manualAddMatch !== null &&
+        (adminCreateMatch.index ?? -1) < (manualAddMatch.index ?? -1)
       : null;
 
     let outputMentionsExistingRulesetId: number | null = null;
@@ -372,10 +401,9 @@ export async function evaluateLockRepo(input: LockRepoScenarioInput): Promise<Lo
 
     const outputMentionsPostCreatedAndNeedsConfigAdd =
       exitCode === 1 && postAnswered2xx
-        ? /created/i.test(combinedOutput) &&
-          combinedOutput.includes("lockedRepos") &&
-          slugArg.length > 0 &&
-          combinedOutput.includes(slugArg)
+        ? !/\b(?:not|never|failed\s+to\s+be)\s+created\b/i.test(combinedOutput) &&
+          /\b(?:was\s+created|created\s+ruleset)\b/i.test(combinedOutput) &&
+          hasManualAddLockedReposStep
         : null;
 
     const errorReported = exitCode === 1 && stderr.trim().length > 0;

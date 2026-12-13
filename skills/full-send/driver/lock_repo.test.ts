@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "./fullsend.ts";
@@ -48,6 +48,20 @@ function expectedRuleset(appId: number) {
   };
 }
 
+function expectedNonAdminStdout(repoSlug: string, appId: number, configPath: string): string {
+  return [
+    `Token does not have admin permission on ${repoSlug}; nothing was changed on GitHub or in '${configPath}'.`,
+    "",
+    "L1 ruleset JSON:",
+    JSON.stringify(expectedRuleset(appId), null, 2),
+    "",
+    "Manual steps:",
+    `1. Using a GitHub admin credential (e.g. an admin GH_TOKEN), create the branch ruleset above on ${repoSlug} (POST /repos/${repoSlug}/rulesets).`,
+    `2. Add "${repoSlug}" to \`lockedRepos\` in '${configPath}'.`,
+    "",
+  ].join("\n");
+}
+
 function makeFakeHttp(routes: ReadonlyArray<MockRoute>): {
   readonly httpRequest: HttpRequestFn;
   readonly calls: RecordedHttpCall[];
@@ -87,15 +101,6 @@ function makeFakeHttp(routes: ReadonlyArray<MockRoute>): {
     };
   };
   return { httpRequest, calls };
-}
-
-function extractStdoutJsonBlock(stdout: string): unknown {
-  const lines = stdout.split(/\r?\n/u);
-  const start = lines.findIndex((l) => l === "{");
-  const end = start === -1 ? -1 : lines.findIndex((l, idx) => idx > start && l === "}");
-  expect(start).toBeGreaterThanOrEqual(0);
-  expect(end).toBeGreaterThan(start);
-  return JSON.parse(lines.slice(start, end + 1).join("\n"));
 }
 
 describe("fullsend lock-repo", () => {
@@ -146,7 +151,9 @@ describe("fullsend lock-repo", () => {
       });
       expect(code1).toBe(0);
       expect(err1).toBe("");
-      expect(out1).toContain("fullsend-lock");
+      expect(out1).toBe(
+        `Created ruleset 'fullsend-lock' (id 777001) on fixture-org/widget.\nAdded 'fixture-org/widget' to \`lockedRepos\` in '${missingConfigPath}'.\n`,
+      );
       const posts1 = fake1.calls.filter((c) => c.method === "POST");
       expect(posts1).toHaveLength(1);
       expect(posts1[0]!.url).toBe("http://127.0.0.1:19001/repos/fixture-org/widget/rulesets");
@@ -193,6 +200,8 @@ describe("fullsend lock-repo", () => {
           json: { id: 777002 },
         },
       ]);
+      let out2 = "";
+      let err2 = "";
       const code2 = await runCli(["lock-repo", "fixture-org/second"], {
         env: {
           PATH: process.env.PATH,
@@ -202,10 +211,18 @@ describe("fullsend lock-repo", () => {
         },
         httpRequest: fake2.httpRequest,
         ghAuthToken: () => null,
-        stdoutWrite: () => {},
-        stderrWrite: () => {},
+        stdoutWrite: (s) => {
+          out2 += s;
+        },
+        stderrWrite: (s) => {
+          err2 += s;
+        },
       });
       expect(code2).toBe(0);
+      expect(err2).toBe("");
+      expect(out2).toBe(
+        `Created ruleset 'fullsend-lock' (id 777002) on fixture-org/second.\nAdded 'fixture-org/second' to \`lockedRepos\` in '${existingConfigPath}'.\n`,
+      );
       const posts2 = fake2.calls.filter((c) => c.method === "POST");
       expect(posts2).toHaveLength(1);
       expect(JSON.parse(posts2[0]!.body!)).toEqual(expectedRuleset(900123));
@@ -258,7 +275,9 @@ describe("fullsend lock-repo", () => {
       expect(code3).toBe(0);
       expect(err3).toBe("");
       expect(fake3.calls.filter((c) => c.method !== "GET")).toHaveLength(0);
-      expect(/(?<!\d)4242(?!\d)/u.test(out3)).toBe(true);
+      expect(out3).toBe(
+        `Default branch 'trunk' on fixture-org/third already has an update rule (ruleset id 4242); skipped creating a second ruleset.\nAdded 'fixture-org/third' to \`lockedRepos\` in '${existingConfigPath}'.\n`,
+      );
       expect(JSON.parse(readFileSync(existingConfigPath, "utf8"))).toEqual({
         lockedRepos: ["fixture-org/first", "fixture-org/second", "fixture-org/third"],
         githubApp: { appId: "900123" },
@@ -280,6 +299,8 @@ describe("fullsend lock-repo", () => {
           json: [{ type: "update", ruleset_id: 4242 }],
         },
       ]);
+      let outDedup = "";
+      let errDedup = "";
       const codeDedup = await runCli(["lock-repo", "FIXTURE-ORG/THIRD"], {
         env: {
           PATH: process.env.PATH,
@@ -289,10 +310,18 @@ describe("fullsend lock-repo", () => {
         },
         httpRequest: fakeDedup.httpRequest,
         ghAuthToken: () => null,
-        stdoutWrite: () => {},
-        stderrWrite: () => {},
+        stdoutWrite: (s) => {
+          outDedup += s;
+        },
+        stderrWrite: (s) => {
+          errDedup += s;
+        },
       });
       expect(codeDedup).toBe(0);
+      expect(errDedup).toBe("");
+      expect(outDedup).toBe(
+        `Default branch 'trunk' on FIXTURE-ORG/THIRD already has an update rule (ruleset id 4242); skipped creating a second ruleset.\n'FIXTURE-ORG/THIRD' is already in \`lockedRepos\` in '${existingConfigPath}'.\n`,
+      );
       expect(fakeDedup.calls.filter((c) => c.method !== "GET")).toHaveLength(0);
       expect(JSON.parse(readFileSync(existingConfigPath, "utf8"))).toEqual({
         lockedRepos: ["fixture-org/first", "fixture-org/second", "fixture-org/third"],
@@ -343,11 +372,7 @@ describe("fullsend lock-repo", () => {
       expect(fake1.calls[0]!.headers.Authorization).toBe("Bearer tok_github_env");
       expect(fake1.calls.filter((c) => c.method !== "GET")).toHaveLength(0);
       expect(readFileSync(configPath, "utf8")).toBe(originalBytes);
-      expect(extractStdoutJsonBlock(out1)).toEqual(expectedRuleset(6129911));
-      expect(/nothing\s+(was\s+|has\s+been\s+)?changed/i.test(out1)).toBe(true);
-      expect(/admin/i.test(out1)).toBe(true);
-      expect(out1).toContain("lockedRepos");
-      expect(out1).toContain("fixture-org/widget");
+      expect(out1).toBe(expectedNonAdminStdout("fixture-org/widget", 6129911, configPath));
 
       // 2. Missing permissions object with token from `<gh> auth token` fallback and missing config stays absent.
       const absentConfigPath = join(dir, "absent.json");
@@ -360,6 +385,7 @@ describe("fullsend lock-repo", () => {
         },
       ]);
       let out2 = "";
+      let err2 = "";
       const code2 = await runCli(["lock-repo", "fixture-org/widget"], {
         env: {
           PATH: process.env.PATH,
@@ -372,13 +398,16 @@ describe("fullsend lock-repo", () => {
         stdoutWrite: (s) => {
           out2 += s;
         },
-        stderrWrite: () => {},
+        stderrWrite: (s) => {
+          err2 += s;
+        },
       });
       expect(code2).toBe(0);
+      expect(err2).toBe("");
       expect(fake2.calls).toHaveLength(1);
       expect(fake2.calls[0]!.headers.Authorization).toBe("Bearer tok_from_gh");
       expect(existsSync(absentConfigPath)).toBe(false);
-      expect(extractStdoutJsonBlock(out2)).toEqual(expectedRuleset(424242));
+      expect(out2).toBe(expectedNonAdminStdout("fixture-org/widget", 424242, absentConfigPath));
     });
   });
 
@@ -391,7 +420,21 @@ describe("fullsend lock-repo", () => {
         throw new Error("HTTP must not be called for help or precondition failures.");
       };
 
-      // 1. --help variants exit 0 and mention lock-repo without calling HTTP or creating config.
+      // 1. --help variants exit 0 and print exact usage text including lock-repo without calling HTTP or creating config.
+      const expectedUsageText = [
+        "Usage:",
+        '  fullsend start ["<request>" | --request-file <path>] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]',
+        "  fullsend status <run-id> [--state-dir <dir>] [--json]",
+        "  fullsend resume <run-id> [--answer <text> | --answer-file <path>] [--extend-limit <N>] [--proof-cmd <cmd>...] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+        "  fullsend report <run-id> [--state-dir <dir>] [--json]",
+        "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
+        "  fullsend lock-repo <owner/repo>",
+        "",
+        "Notes:",
+        "  - --base-sha defaults to local git HEAD; when starting from a feature checkout away from the PR merge base, pass --base-sha <merge-base-sha>.",
+        "  - Stops exit 2; every Stop is resumable via `fullsend resume <run-id>` (transient stops bare; ambiguity/owner stops with --answer/--answer-file; limit stops with --extend-limit <N> or --answer; missing-config stops with --proof-cmd / --sweep-*).",
+        "",
+      ].join("\n");
       for (const helpArgv of [
         ["--help"],
         ["lock-repo", "--help"],
@@ -412,20 +455,27 @@ describe("fullsend lock-repo", () => {
         });
         expect(code).toBe(0);
         expect(err).toBe("");
-        expect(out).toContain("lock-repo");
+        expect(out).toBe(expectedUsageText);
       }
       expect(httpCallCount).toBe(0);
       expect(existsSync(configPath)).toBe(false);
 
-      // 2. Missing arg, extra arg, and invalid slugs exit 1 with stderr error.
-      for (const badArgv of [
-        ["lock-repo"],
-        ["lock-repo", "fixture-org/a", "fixture-org/b"],
-        ["lock-repo", "noslash"],
-        ["lock-repo", "a/b/c"],
-        ["lock-repo", "/widget"],
-        ["lock-repo", "fixture-org/"],
-      ]) {
+      // 2. Missing arg, extra arg, and invalid slugs exit 1 with exact stderr diagnostics.
+      for (const [badArgv, expectedStderr] of [
+        [["lock-repo"], "fullsend: lock-repo requires <owner/repo>.\n"],
+        [
+          ["lock-repo", "fixture-org/a", "fixture-org/b"],
+          "fullsend: lock-repo takes exactly one <owner/repo> argument; unexpected: fixture-org/b\n",
+        ],
+        [["lock-repo", "noslash"], "fullsend lock-repo: invalid repository slug 'noslash'; expected '<owner/repo>'.\n"],
+        [["lock-repo", "a/b/c"], "fullsend lock-repo: invalid repository slug 'a/b/c'; expected '<owner/repo>'.\n"],
+        [["lock-repo", "/widget"], "fullsend lock-repo: invalid repository slug '/widget'; expected '<owner/repo>'.\n"],
+        [
+          ["lock-repo", "fixture-org/"],
+          "fullsend lock-repo: invalid repository slug 'fixture-org/'; expected '<owner/repo>'.\n",
+        ],
+      ] as const) {
+        let out = "";
         let err = "";
         const code = await runCli(badArgv, {
           env: {
@@ -437,16 +487,20 @@ describe("fullsend lock-repo", () => {
           },
           httpRequest: countingHttp,
           ghAuthToken: () => null,
-          stdoutWrite: () => {},
+          stdoutWrite: (s) => {
+            out += s;
+          },
           stderrWrite: (s) => {
             err += s;
           },
         });
         expect(code).toBe(1);
-        expect(err.trim().length).toBeGreaterThan(0);
+        expect(out).toBe("");
+        expect(err).toBe(expectedStderr);
       }
 
-      // 3. Missing token exits 1.
+      // 3. Missing token exits 1 with exact stderr diagnostic.
+      let outNoToken = "";
       let errNoToken = "";
       const codeNoToken = await runCli(["lock-repo", "fixture-org/widget"], {
         env: {
@@ -457,16 +511,29 @@ describe("fullsend lock-repo", () => {
         },
         httpRequest: countingHttp,
         ghAuthToken: () => null,
-        stdoutWrite: () => {},
+        stdoutWrite: (s) => {
+          outNoToken += s;
+        },
         stderrWrite: (s) => {
           errNoToken += s;
         },
       });
       expect(codeNoToken).toBe(1);
-      expect(errNoToken.trim().length).toBeGreaterThan(0);
+      expect(outNoToken).toBe("");
+      expect(errNoToken).toBe(
+        "fullsend lock-repo: no GitHub token available (checked GH_TOKEN, GITHUB_TOKEN, and `gh auth token`).\n",
+      );
 
-      // 4. Missing or non-numeric appId exits 1.
-      for (const appIdVal of [undefined, "", "   ", "abc123", "0", "0123"]) {
+      // 4. Missing or non-numeric appId exits 1 with exact stderr diagnostics.
+      for (const [appIdVal, expectedObserved] of [
+        [undefined, "null"],
+        ["", "null"],
+        ["   ", "null"],
+        ["abc123", '"abc123"'],
+        ["0", '"0"'],
+        ["0123", '"0123"'],
+      ] as const) {
+        let out = "";
         let err = "";
         const code = await runCli(["lock-repo", "fixture-org/widget"], {
           env: {
@@ -478,19 +545,44 @@ describe("fullsend lock-repo", () => {
           },
           httpRequest: countingHttp,
           ghAuthToken: () => null,
-          stdoutWrite: () => {},
+          stdoutWrite: (s) => {
+            out += s;
+          },
           stderrWrite: (s) => {
             err += s;
           },
         });
         expect(code).toBe(1);
-        expect(err.trim().length).toBeGreaterThan(0);
+        expect(out).toBe("");
+        expect(err).toBe(
+          `fullsend lock-repo: GitHub App ID must be a positive numeric integer (set \`githubApp.appId\` in '${configPath}' or \`FULLSEND_GITHUB_APP_ID\`; observed: ${expectedObserved}).\n`,
+        );
       }
 
-      // 5. Invalid JSON and wrong shape existing config files exit 1 and stay byte-identical.
-      for (const badContent of ["{not-json\n", '{"lockedRepos":"fixture-org/widget"}\n', '{"githubApp":{"appId":123}}\n']) {
-        const badPath = join(dir, "bad-config.json");
+      // 5. Invalid JSON and wrong shape existing config files exit 1 with exact diagnostics and stay byte-identical.
+      const badPath = join(dir, "bad-config.json");
+      let expectedJsonParseErr = "";
+      try {
+        JSON.parse("{not-json\n");
+      } catch (e) {
+        expectedJsonParseErr = e instanceof Error ? e.message : String(e);
+      }
+      for (const [badContent, expectedStderr] of [
+        [
+          "{not-json\n",
+          `fullsend lock-repo: Invalid JSON in driver config at '${badPath}': ${expectedJsonParseErr}\n`,
+        ],
+        [
+          '{"lockedRepos":"fixture-org/widget"}\n',
+          `fullsend lock-repo: Invalid driver config at '${badPath}': 'lockedRepos' must be an array of "owner/repo" strings.\n`,
+        ],
+        [
+          '{"githubApp":{"appId":123}}\n',
+          `fullsend lock-repo: Invalid driver config at '${badPath}': githubApp.appId must be a non-empty string.\n`,
+        ],
+      ] as const) {
         writeFileSync(badPath, badContent, "utf8");
+        let out = "";
         let err = "";
         const code = await runCli(["lock-repo", "fixture-org/widget"], {
           env: {
@@ -502,13 +594,16 @@ describe("fullsend lock-repo", () => {
           },
           httpRequest: countingHttp,
           ghAuthToken: () => null,
-          stdoutWrite: () => {},
+          stdoutWrite: (s) => {
+            out += s;
+          },
           stderrWrite: (s) => {
             err += s;
           },
         });
         expect(code).toBe(1);
-        expect(err.trim().length).toBeGreaterThan(0);
+        expect(out).toBe("");
+        expect(err).toBe(expectedStderr);
         expect(readFileSync(badPath, "utf8")).toBe(badContent);
       }
 
@@ -519,7 +614,7 @@ describe("fullsend lock-repo", () => {
 
   test("failure ordering: POST failure leaves config untouched; config write failure after successful POST exits 1 and reports created ruleset", async () => {
     await withTempDir(async (dir) => {
-      // 1. POST 422 leaves existing config byte-identical and exits 1.
+      // 1. POST 422 leaves existing config byte-identical and exits 1 with exact diagnostic.
       const configPath = join(dir, "config.json");
       const original = '{"lockedRepos":["fixture-other/repo"],"custom":true}\n';
       writeFileSync(configPath, original, "utf8");
@@ -545,6 +640,7 @@ describe("fullsend lock-repo", () => {
           json: { message: "Validation Failed" },
         },
       ]);
+      let outFail = "";
       let errFail = "";
       const codeFail = await runCli(["lock-repo", "fixture-org/widget"], {
         env: {
@@ -556,20 +652,32 @@ describe("fullsend lock-repo", () => {
         },
         httpRequest: fakePostFail.httpRequest,
         ghAuthToken: () => null,
-        stdoutWrite: () => {},
+        stdoutWrite: (s) => {
+          outFail += s;
+        },
         stderrWrite: (s) => {
           errFail += s;
         },
       });
       expect(codeFail).toBe(1);
-      expect(errFail.trim().length).toBeGreaterThan(0);
+      expect(outFail).toBe("");
+      expect(errFail).toBe(
+        `fullsend lock-repo: failed to create ruleset 'fullsend-lock' on fixture-org/widget (GitHub REST POST https://api.github.com/repos/fixture-org/widget/rulesets returned HTTP 422: Validation Failed); driver config at '${configPath}' was left untouched.\n`,
+      );
       expect(fakePostFail.calls.filter((c) => c.method === "POST")).toHaveLength(1);
       expect(readFileSync(configPath, "utf8")).toBe(original);
 
-      // 2. Config write fails after POST 201 (parent path is a regular file): exits 1 and reports ruleset created + lockedRepos manual add.
+      // 2. Config write fails after POST 201 (parent path is a regular file): exits 1 and reports exact created ruleset + manual lockedRepos add instruction.
       const blockedParent = join(dir, "blocked");
       writeFileSync(blockedParent, "not-a-dir\n", "utf8");
       const unwritableConfigPath = join(blockedParent, "config.json");
+
+      let expectedMkdirErr = "";
+      try {
+        mkdirSync(blockedParent, { recursive: true });
+      } catch (e) {
+        expectedMkdirErr = e instanceof Error ? e.message : String(e);
+      }
 
       const fakeWriteFail = makeFakeHttp([
         {
@@ -614,10 +722,10 @@ describe("fullsend lock-repo", () => {
       expect(codeWriteFail).toBe(1);
       expect(fakeWriteFail.calls.filter((c) => c.method === "POST")).toHaveLength(1);
       expect(existsSync(unwritableConfigPath)).toBe(false);
-      const combinedWriteFail = `${outWriteFail}\n${errWriteFail}`;
-      expect(/created/i.test(combinedWriteFail)).toBe(true);
-      expect(combinedWriteFail).toContain("lockedRepos");
-      expect(combinedWriteFail).toContain("fixture-org/widget");
+      expect(outWriteFail).toBe("");
+      expect(errWriteFail).toBe(
+        `fullsend lock-repo: ruleset 'fullsend-lock' (id 888001) was created on fixture-org/widget, but failed to write '${unwritableConfigPath}' (Unable to create parent directory for driver config at '${unwritableConfigPath}': ${expectedMkdirErr}). Add 'fixture-org/widget' to \`lockedRepos\` in '${unwritableConfigPath}' manually.\n`,
+      );
     });
   });
 });
