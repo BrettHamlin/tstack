@@ -15,7 +15,8 @@ import {
 } from "./github_rest.ts";
 
 const MAX_RULES_PAGES = 100;
-const REPO_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+const OWNER_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+const REPO_NAME_PATTERN = /^[A-Za-z0-9._-]+$/u;
 
 export interface LockRepoOptions {
   readonly repoSlug: string;
@@ -36,12 +37,12 @@ function formatErrorDetail(err: unknown): string {
 }
 
 export function parseLockRepoSlug(repoSlug: string): { readonly owner: string; readonly repo: string } | null {
-  if (!REPO_SLUG_PATTERN.test(repoSlug)) return null;
   const slashIndex = repoSlug.indexOf("/");
   if (slashIndex <= 0 || slashIndex !== repoSlug.lastIndexOf("/")) return null;
   const owner = repoSlug.slice(0, slashIndex);
   const repo = repoSlug.slice(slashIndex + 1);
-  if (!owner || !repo) return null;
+  if (!OWNER_SLUG_PATTERN.test(owner) || !REPO_NAME_PATTERN.test(repo)) return null;
+  if (repo === "." || repo === "..") return null;
   return { owner, repo };
 }
 

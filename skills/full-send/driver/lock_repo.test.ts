@@ -408,6 +408,42 @@ describe("fullsend lock-repo", () => {
       expect(fake2.calls[0]!.headers.Authorization).toBe("Bearer tok_from_gh");
       expect(existsSync(absentConfigPath)).toBe(false);
       expect(out2).toBe(expectedNonAdminStdout("fixture-org/widget", 424242, absentConfigPath));
+
+      // 3. Valid GitHub repo names with leading punctuation (e.g. owner/.github) are accepted.
+      const fake3 = makeFakeHttp([
+        {
+          method: "GET",
+          url: "https://api.github.com/repos/fixture-org/.github",
+          token: "tok_github_env",
+          json: { default_branch: "main", permissions: { admin: false } },
+        },
+      ]);
+      let out3 = "";
+      let err3 = "";
+      const code3 = await runCli(["lock-repo", "fixture-org/.github"], {
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          FULLSEND_CONFIG_PATH: absentConfigPath,
+          GH_TOKEN: "tok_github_env",
+          FULLSEND_GITHUB_APP_ID: "424242",
+        },
+        httpRequest: fake3.httpRequest,
+        ghAuthToken: () => null,
+        stdoutWrite: (s) => {
+          out3 += s;
+        },
+        stderrWrite: (s) => {
+          err3 += s;
+        },
+      });
+      expect(code3).toBe(0);
+      expect(err3).toBe("");
+      expect(fake3.calls).toHaveLength(1);
+      expect(fake3.calls[0]!.url).toBe("https://api.github.com/repos/fixture-org/.github");
+      expect(fake3.calls[0]!.headers.Authorization).toBe("Bearer tok_github_env");
+      expect(existsSync(absentConfigPath)).toBe(false);
+      expect(out3).toBe(expectedNonAdminStdout("fixture-org/.github", 424242, absentConfigPath));
     });
   });
 
@@ -473,6 +509,14 @@ describe("fullsend lock-repo", () => {
         [
           ["lock-repo", "fixture-org/"],
           "fullsend lock-repo: invalid repository slug 'fixture-org/'; expected '<owner/repo>'.\n",
+        ],
+        [
+          ["lock-repo", "fixture-org/."],
+          "fullsend lock-repo: invalid repository slug 'fixture-org/.'; expected '<owner/repo>'.\n",
+        ],
+        [
+          ["lock-repo", "fixture-org/.."],
+          "fullsend lock-repo: invalid repository slug 'fixture-org/..'; expected '<owner/repo>'.\n",
         ],
       ] as const) {
         let out = "";
