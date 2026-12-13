@@ -18,6 +18,7 @@ import {
 } from "../journal.ts";
 import { defaultLockPath } from "../lock.ts";
 import { runPipeline, type PipelineCheckpoint, type PipelineOptions } from "../pipeline.ts";
+import { startFakeGitHubServer } from "./fake_github.ts";
 
 const DRIVER_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 export const FULLSEND_BIN = join(DRIVER_DIR, "..", "scripts", "fullsend");
@@ -339,6 +340,9 @@ export function createDriverCase(opts: {
     ? commitFeatureBranch(repoDir, opts.freshRepo.branch, opts.freshRepo.readme ?? `# ${opts.name}\n`, opts.freshRepo.commitMsg ?? "feature commit")
     : baseSha;
   const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+  const fakeGitHub = startFakeGitHubServer();
+  const driverConfigPath = join(caseDir, "driver-config.json");
+  writeFileSync(driverConfigPath, JSON.stringify({ lockedRepos: [] }), "utf8");
   const fakeT3 = startFullPipelineT3(baseSha, {
     ...opts.t3,
     ...(opts.freshRepo?.branch ? { reviewBaseSha: baseSha, reviewHeadSha: headSha } : {}),
@@ -346,10 +350,13 @@ export function createDriverCase(opts: {
   const cliEnv: Record<string, string | undefined> = {
     ...process.env, T3CODE_THREAD_ID: "", TSTACK_GH: fakeGh, FULLSEND_STATE_DIR: stateDir,
     FULLSEND_MCP_URL: fakeT3.mcpUrl, FULLSEND_MCP_TOKEN: fakeT3.token,
+    FULLSEND_GITHUB_API_URL: fakeGitHub.apiBaseUrl,
+    FULLSEND_CONFIG_PATH: driverConfigPath,
+    GH_TOKEN: "ghp_fake_driver_scenario_token",
     ...(opts.includeLockPathEnv ? { FULLSEND_LOCK_PATH: defaultLockPath() } : {}),
   };
   return {
-    caseDir, repoDir, baseSha, headSha, stateDir, ghDbPath, fakeGh, fakeT3, cliEnv,
+    caseDir, repoDir, baseSha, headSha, stateDir, ghDbPath, fakeGh, fakeGitHub, fakeT3, cliEnv,
     initRun(
       requestText: string,
       overrides: Partial<Parameters<typeof initializeRun>[0]> & { omitProjectId?: boolean; omitMcpUrl?: boolean } = {},
@@ -374,7 +381,10 @@ export function createDriverCase(opts: {
     threadsMatching: (substr: string) => fakeT3.launchedThreads.filter((t) => t.title.includes(substr) && !isSplitThreadTitle(t.title)),
     launchRpcs: (substr: string) => fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes(substr)),
     waitsFor: (threadId: string) => fakeT3.calls.filter((c) => c.toolName === "t3_thread_wait" && c.args.threadId === threadId),
-    stop: () => fakeT3.stop(),
+    stop: () => {
+      fakeT3.stop();
+      fakeGitHub.stop();
+    },
   };
 }
 

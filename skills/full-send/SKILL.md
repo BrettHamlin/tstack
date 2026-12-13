@@ -77,10 +77,10 @@ skills/full-send/scripts/fullsend report <run-id> [--state-dir <dir>] [--json]
 - `start` runs the full end-to-end pipeline and defaults to `--detach` (pass `--foreground` to run inline).
 - `resume` defaults to `--foreground`.
 - Foreground `start` / `resume` prints a one-line status summary (or status JSON with `--json`); run `fullsend report <run-id>` to render the full Markdown or JSON report.
-- Exit codes for foreground `start` / `resume`:
+- Exit codes for `start` / `resume`:
   - `0`: run completed (or detached worker spawned).
   - `2`: run stopped cleanly for owner action (`status: "stopped"` — inspect `fullsend report <run-id>`).
-  - `1`: error or refused preflight/CLI invocation.
+  - `1`: error, refused preflight/CLI invocation, or pre-run L3 lock check refusal (no run directory or journal is created; without `--json` the single owner question is printed on stderr; with `--json` one JSON object `{"status": "refused", "question": "..."}` is printed on stdout).
 
 ## Pipeline Stages
 
@@ -118,6 +118,12 @@ Repositories listed in `lockedRepos` merge **only through the full-send driver**
   }
   ```
 - **App credentials:** `FULLSEND_GITHUB_APP_ID`, `FULLSEND_GITHUB_APP_INSTALLATION_ID`, and `FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH` override the file values. `privateKeyPath` must be an absolute path (`~` is not expanded), mode `0600`, and located outside any git repository. The installation token is minted in-memory inside the driver process only and is never written to disk, logs, or passed to `scripts/gate`.
+- **Pre-run L3 lock check (`fullsend start`):** runs synchronously in `fullsend start` (for both `--detach` and `--foreground`), after argument and request validation and before `initializeRun`, the `started` report, or any detached worker spawn. It does not run on `resume`, `_run`, or split child runs, and no flag, environment variable, or config key can skip or weaken it.
+  - **Target repo & credentials:** resolves the repo via `--repo`, then `FULLSEND_REPO`, then the git `origin` remote. Resolves the agent GitHub token via `GH_TOKEN`, then `GITHUB_TOKEN`, then `<gh> auth token` (where `<gh>` is `TSTACK_GH` or `gh`). Calls the GitHub REST API directly at `https://api.github.com` (override with `FULLSEND_GITHUB_API_URL`, primarily for local/test endpoints).
+  - **Every repo (locked or unlocked):** calls `GET /repos/{owner}/{repo}` with the agent token and requires `permissions.admin === false` (refuses on `true` or missing), then reads `GET /repos/{owner}/{repo}/rules/branches/{default_branch}` across every `Link` `rel="next"` page (guarding against pagination loops) to collect all `update` rules and their unique `ruleset_id` values.
+  - **Unlocked repos (not in `lockedRepos`):** if any `update` rule is found on the default branch, refuses with an owner question containing ``this repo is locked on GitHub; add it to `lockedRepos` ``. Otherwise continues on the standard unlocked path with no GitHub App credentials required.
+  - **Locked repos (in `lockedRepos`):** requires at least one `update` rule on the default branch, valid GitHub App installation credentials, and for every unique `update` `ruleset_id` (across all pages) reads `GET /repos/{owner}/{repo}/rulesets/{id}` with both the App token and the agent token. Requires `enforcement === "active"`, `current_user_can_bypass === "always"` (App token) and `"never"` (agent token), and whenever `bypass_actors` is present in the App-token response requires it to be exactly the configured App (`actor_type: "Integration"`, `actor_id: Number(appId)`, `bypass_mode: "always"`) and Repository admin (`actor_type: "RepositoryRole"`, `actor_id: 5`, `bypass_mode: "pull_request"`) in any order with no extras (omitted `bypass_actors` does not refuse).
+  - **Fail-closed & refusal behaviour:** any invalid driver config, missing/invalid App credentials on a locked repo, non-numeric `appId` when comparing `bypass_actors`, missing agent token, non-2xx HTTP status, network error, pagination loop, or unparseable JSON refuses before any run directory or journal is created. On refusal, `fullsend start` sends `fullsend_run_report(refused)` without a `runId` when `T3CODE_THREAD_ID` is set (report failures stay a stderr warning and never change the outcome), prints the single concrete owner question to stderr (or `{"status": "refused", "question": "..."}` to stdout with `--json`), and exits `1`.
 
 ## Run Reports to T3 (`fullsend_run_report`)
 

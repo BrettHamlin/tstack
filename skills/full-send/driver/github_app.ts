@@ -6,6 +6,7 @@ import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 
 export interface HttpResponseLike {
   readonly status: number;
+  readonly headers?: Headers | Map<string, string> | Record<string, string | undefined>;
   readonly text: () => Promise<string>;
 }
 
@@ -145,10 +146,11 @@ export function signGitHubAppJwt(params: {
   }
 }
 
-const defaultHttpRequest: HttpRequestFn = async (url, init) => {
+export const defaultHttpRequest: HttpRequestFn = async (url, init) => {
   const res = await fetch(url, init);
   return {
     status: res.status,
+    headers: res.headers,
     text: () => res.text(),
   };
 };

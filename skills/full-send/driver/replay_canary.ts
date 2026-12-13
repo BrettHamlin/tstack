@@ -7,6 +7,7 @@ import { resolveKeytoolPath } from "./grader.ts";
 import { replayJournal, resolveRunPaths } from "./journal.ts";
 import { resolveScanScriptPath } from "./pipeline.ts";
 import type { OrchestratorCapabilities } from "./t3.ts";
+import { startFakeGitHubServer } from "./test_helpers/fake_github.ts";
 
 export type CanaryVariant = "standard" | "moving_base";
 
@@ -612,6 +613,10 @@ export async function runCanaryVariant(
     },
   });
 
+  const fakeGitHub = startFakeGitHubServer();
+  const driverConfigPath = join(root, "driver-config.json");
+  writeFileSync(driverConfigPath, JSON.stringify({ lockedRepos: [] }), "utf8");
+
   try {
     const fullsendCmd = opts.fullsendBin ?? FULLSEND_BIN;
     const proc = Bun.spawn(
@@ -649,6 +654,9 @@ export async function runCanaryVariant(
           PATH: `${binDir}:${process.env.PATH ?? ""}`,
           FULLSEND_MCP_URL: fakeT3.mcpUrl,
           FULLSEND_MCP_TOKEN: fakeT3.token,
+          FULLSEND_GITHUB_API_URL: fakeGitHub.apiBaseUrl,
+          FULLSEND_CONFIG_PATH: driverConfigPath,
+          GH_TOKEN: "ghp_fake_replay_canary_token",
           TSTACK_GH: fakeGhPath,
           TSTACK_ANSWER_KEY_TOOL: opts.keytoolPath,
           TSTACK_TEST_INTEGRITY_SCAN: opts.scanPath,
@@ -731,6 +739,7 @@ export async function runCanaryVariant(
     };
   } finally {
     fakeT3.stop();
+    fakeGitHub.stop();
     rmSync(root, { recursive: true, force: true });
   }
 }
