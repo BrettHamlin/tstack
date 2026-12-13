@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Universal UI Feature Contract Validator."""
+"""Unit tests for Universal UI Feature Contract Validator and schema parity."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 
 from validate_contract import main, validate_contract
 
+SCHEMA_PATH = Path(__file__).resolve().parents[3] / "b-stack" / "contracts" / "ui-feature-contract.schema.json"
+
 
 def make_valid_contract() -> dict:
     return {
@@ -18,6 +20,7 @@ def make_valid_contract() -> dict:
         "featureId": "FEAT-101",
         "title": "Saved Filters Sheet",
         "platform": "ios",
+        "summary": "Allows agents to view and manage saved filters.",
         "sources": [
             {"id": "src-ticket", "kind": "ticket", "ref": "FEAT-101"},
             {"id": "src-figma", "kind": "figma", "ref": "https://figma.com/file/abc"},
@@ -32,6 +35,7 @@ def make_valid_contract() -> dict:
             "happy": {
                 "status": "required",
                 "expectedBehavior": "Displays saved filter rows.",
+                "uiElements": ["SavedFilterRow", "CreateFilterButton"],
                 "verification": ["Snapshot test renders populated list"],
                 "sourceIds": ["src-ticket", "src-figma"],
             },
@@ -60,6 +64,16 @@ def make_valid_contract() -> dict:
                 "verification": ["Unit test verifies cached fallback"],
                 "sourceIds": ["src-ticket"],
             },
+            "custom": [
+                {
+                    "name": "partialFailure",
+                    "status": "required",
+                    "trigger": "Background sync fails while cached filters exist",
+                    "expectedBehavior": "Keeps cached list visible and shows subtle sync warning.",
+                    "verification": ["Unit test covers partialFailure banner"],
+                    "sourceIds": ["src-ticket"],
+                }
+            ],
         },
         "appearance": {
             "darkMode": {
@@ -89,7 +103,7 @@ def make_valid_contract() -> dict:
 
 
 class TestFeatureContractValidator(unittest.TestCase):
-    def test_valid_contract_passes(self) -> None:
+    def test_valid_contract_with_custom_state_passes(self) -> None:
         errors = validate_contract(make_valid_contract())
         self.assertEqual(errors, [])
 
@@ -128,6 +142,45 @@ class TestFeatureContractValidator(unittest.TestCase):
         c2 = copy.deepcopy(c)
         c2["states"]["offline"]["notApplicableReason"] = "Feature is local-only."
         self.assertEqual(validate_contract(c2), [])
+
+    def test_unhashable_enum_values_do_not_crash(self) -> None:
+        c = make_valid_contract()
+        c["platform"] = ["ios"]
+        c["confidence"]["level"] = {"high": True}
+        c["states"]["happy"]["status"] = ["required"]
+        errors = validate_contract(c)
+        self.assertTrue(any("platform must be one of" in e for e in errors))
+        self.assertTrue(any("confidence.level must be one of" in e for e in errors))
+        self.assertTrue(any("states.happy.status must be one of" in e for e in errors))
+
+    def test_additional_properties_and_optional_field_types_enforced(self) -> None:
+        c = make_valid_contract()
+        c["unexpectedTopLevel"] = True
+        c["summary"] = 123
+        c["states"]["happy"]["uiElements"] = [123]
+        c["states"]["happy"]["extraField"] = "nope"
+        errors = validate_contract(c)
+        self.assertTrue(any("unexpectedTopLevel is not an allowed property" in e for e in errors))
+        self.assertTrue(any("summary must be a string" in e for e in errors))
+        self.assertTrue(any("states.happy.uiElements must be a list of non-empty strings" in e for e in errors))
+        self.assertTrue(any("states.happy.extraField is not an allowed property" in e for e in errors))
+
+    def test_schema_parity_and_custom_state_definition(self) -> None:
+        if not SCHEMA_PATH.is_file():
+            self.skipTest(f"Schema not found at {SCHEMA_PATH}")
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        # Verify customStateSpec exists and is referenced directly (not allOf with additionalProperties: false)
+        self.assertIn("customStateSpec", schema["$defs"])
+        self.assertEqual(
+            schema["properties"]["states"]["properties"]["custom"]["items"],
+            {"$ref": "#/$defs/customStateSpec"},
+        )
+        # If jsonschema is installed, validate fixture directly against the Draft 2020-12 schema
+        try:
+            import jsonschema  # type: ignore
+        except ImportError:
+            return
+        jsonschema.validate(instance=make_valid_contract(), schema=schema)
 
     def test_cli_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

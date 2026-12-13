@@ -2,8 +2,9 @@
 """Universal Swift Cross-File Context Packer.
 
 Extracts changed Swift files from a git diff/range, identifies referenced types,
-ViewModels (@StateObject/@ObservedObject/@EnvironmentObject/@State), child views,
-coordinators, protocols, and repositories, resolves their definitions across the
+ViewModels (@StateObject/@ObservedObject/@EnvironmentObject/@State/@Bindable/
+@Environment(Model.self)), child views, coordinators, protocols, repositories,
+and extensions, resolves their definitions and reverse callers across the
 repository, and emits a deterministic JSON or Markdown context bundle within a
 configurable token budget.
 """
@@ -14,12 +15,10 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
 
 # Common Swift standard library, Foundation, SwiftUI, and UIKit symbols to ignore
 BUILTIN_TYPES: frozenset[str] = frozenset(
@@ -29,6 +28,7 @@ BUILTIN_TYPES: frozenset[str] = frozenset(
         "AnyObject",
         "AnyView",
         "Array",
+        "Bindable",
         "Bool",
         "Binding",
         "Button",
@@ -70,6 +70,7 @@ BUILTIN_TYPES: frozenset[str] = frozenset(
         "NavigationStack",
         "NavigationView",
         "NSObject",
+        "Observable",
         "ObservableObject",
         "ObservedObject",
         "Optional",
@@ -152,26 +153,32 @@ IGNORED_DIRS: frozenset[str] = frozenset(
 # Regexes for deterministic Swift symbol extraction
 DECL_PATTERN = re.compile(
     r"^\s*(?:(?:public|internal|private|fileprivate|open|final|indirect|nonisolated|@MainActor|@\w+(?:\([^)]*\))?)\s+)*"
-    r"(class|struct|enum|protocol|actor|typealias)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"(class|struct|enum|protocol|actor|typealias|extension)\s+([A-Za-z_][A-Za-z0-9_.]*)\b"
 )
 
 PROPERTY_WRAPPER_PATTERN = re.compile(
-    r"@(StateObject|ObservedObject|EnvironmentObject|State|Environment)\b[^\n]*?(?:var|let)\s+\w+\s*:\s*([A-Z][A-Za-z0-9_]*)"
+    r"@(StateObject|ObservedObject|EnvironmentObject|State|Bindable|Environment)\b[^\n]*?(?:var|let)\s+\w+\s*:\s*([^\n={]+)"
 )
 
 PROPERTY_WRAPPER_INIT_PATTERN = re.compile(
-    r"@(StateObject|ObservedObject|EnvironmentObject|State)\b[^\n]*?=\s*([A-Z][A-Za-z0-9_]*)\s*\("
+    r"@(StateObject|ObservedObject|EnvironmentObject|State|Bindable)\b[^\n]*?=\s*([A-Z][A-Za-z0-9_.]*)\s*\("
+)
+
+ENVIRONMENT_TYPE_PATTERN = re.compile(
+    r"@Environment\(\s*([A-Z][A-Za-z0-9_.]*)\.self\s*\)"
 )
 
 TYPE_ANNOTATION_PATTERN = re.compile(
-    r":\s*(?:any\s+|some\s+|weak\s+|unowned\s+)?(?:\[)?([A-Z][A-Za-z0-9_]*)"
+    r":\s*(?:any\s+|some\s+|weak\s+|unowned\s+)?([^\n={,;)]+)"
 )
 
 CONFORMANCE_PATTERN = re.compile(
-    r"\b(?:class|struct|enum|protocol|actor|extension)\s+[A-Za-z_][A-Za-z0-9_]*(?:<[^>]+>)?\s*:\s*([^{]+)"
+    r"\b(?:class|struct|enum|protocol|actor|extension)\s+[A-Za-z_][A-Za-z0-9_.]*(?:<[^>]+>)?\s*:\s*([^{]+)"
 )
 
-INIT_CALL_PATTERN = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\s*\(")
+INIT_CALL_PATTERN = re.compile(r"\b([A-Z][A-Za-z0-9_.]*)\s*\(")
+
+GENERIC_TYPE_TOKEN_PATTERN = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\b")
 
 ROLE_SUFFIXES: tuple[tuple[str, str], ...] = (
     ("ViewModel", "view_model"),
@@ -199,9 +206,19 @@ class SymbolDefinition:
 
 
 @dataclass
+class ReverseReference:
+    symbol: str
+    caller_path: str
+    line: int
+    snippet: str
+    estimated_tokens: int = 0
+
+
+@dataclass
 class ChangedFileSummary:
     path: str
     declared_symbols: list[str] = field(default_factory=list)
+    extended_symbols: list[str] = field(default_factory=list)
     referenced_symbols: list[str] = field(default_factory=list)
     wrapper_references: dict[str, list[str]] = field(default_factory=dict)
 
@@ -216,6 +233,7 @@ class ContextBundle:
     truncated: bool
     changed_files: list[ChangedFileSummary]
     resolved_definitions: list[SymbolDefinition]
+    reverse_references: list[ReverseReference]
     unresolved_symbols: list[str]
 
 
@@ -227,10 +245,12 @@ def estimate_tokens(text: str) -> int:
 
 
 def classify_role(symbol_name: str, kind: str = "", wrapper: str | None = None) -> str:
-    if wrapper in {"StateObject", "ObservedObject", "EnvironmentObject"}:
+    if wrapper in {"StateObject", "ObservedObject", "EnvironmentObject", "Bindable", "Environment"}:
         return "view_model"
     if kind == "protocol":
         return "protocol"
+    if kind == "extension":
+        return "extension"
     for suffix, role in ROLE_SUFFIXES:
         if symbol_name.endswith(suffix):
             return role
@@ -238,87 +258,226 @@ def classify_role(symbol_name: str, kind: str = "", wrapper: str | None = None) 
 
 
 def strip_comments_and_strings(source: str) -> str:
-    """Remove Swift line/block comments and string literals to avoid false symbol hits."""
-    # Remove block comments (non-nested approximation)
-    no_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)
-    # Remove line comments
-    no_line = re.sub(r"//[^\n]*", "", no_block)
-    # Remove double-quoted strings
-    no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', no_line)
-    return no_strings
+    """Single-pass Swift lexer that blanks comments and string literals while preserving newlines.
+
+    Handles:
+    - Line comments: // ...
+    - Nested block comments: /* ... /* ... */ ... */
+    - Standard strings: "..." with backslash escapes
+    - Multi-line strings: \"\"\"...\"\"\"
+    - Raw strings: #"..."#, ##\"\"\"...\"\"\"##, etc.
+    """
+    out: list[str] = []
+    n = len(source)
+    i = 0
+
+    while i < n:
+        ch = source[i]
+
+        # Line comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        # Nested block comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+
+        # Raw string delimiter: one or more '#' immediately followed by '"'
+        if ch == "#":
+            j = i
+            while j < n and source[j] == "#":
+                j += 1
+            hashes = j - i
+            if j < n and source[j] == '"':
+                is_multiline = source[j : j + 3] == '"""'
+                quote = '"""' if is_multiline else '"'
+                close_seq = quote + ("#" * hashes)
+                i = j + len(quote)
+                out.append('""')
+                while i < n:
+                    if source.startswith(close_seq, i):
+                        i += len(close_seq)
+                        break
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                continue
+
+        # Standard or multiline string literal
+        if ch == '"':
+            if source[i : i + 3] == '"""':
+                i += 3
+                out.append('""')
+                while i < n:
+                    if source[i] == "\\" and i + 1 < n:
+                        if source[i + 1] == "\n":
+                            out.append("\n")
+                        i += 2
+                        continue
+                    if source[i : i + 3] == '"""':
+                        i += 3
+                        break
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                continue
+            else:
+                i += 1
+                out.append('""')
+                while i < n:
+                    if source[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if source[i] == '"':
+                        i += 1
+                        break
+                    if source[i] == "\n":
+                        out.append("\n")
+                        i += 1
+                        break
+                    i += 1
+                continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
 
 
-def extract_file_symbols(source: str) -> tuple[list[str], set[str], dict[str, list[str]]]:
-    """Extract declared symbols, referenced types, and property-wrapper ViewModel refs."""
+def _extract_type_names(expr: str) -> list[str]:
+    """Extract all non-builtin PascalCase type identifiers from a type expression (generics, qualified names)."""
+    results: list[str] = []
+    for token in GENERIC_TYPE_TOKEN_PATTERN.findall(expr):
+        if token not in BUILTIN_TYPES and token not in results:
+            results.append(token)
+    return results
+
+
+def extract_file_symbols(
+    source: str,
+) -> tuple[list[str], list[str], set[str], dict[str, list[str]]]:
+    """Extract declared symbols, extended symbols, referenced types, and property-wrapper refs."""
     cleaned = strip_comments_and_strings(source)
     declared: list[str] = []
+    extended: list[str] = []
     referenced: set[str] = set()
     wrappers: dict[str, list[str]] = {}
 
     for line in cleaned.splitlines():
         m = DECL_PATTERN.match(line)
         if m:
-            declared.append(m.group(2))
+            kind, raw_name = m.group(1), m.group(2)
+            base_name = raw_name.split(".")[-1]
+            if kind == "extension":
+                if base_name not in BUILTIN_TYPES:
+                    extended.append(base_name)
+                    referenced.add(base_name)
+            else:
+                declared.append(base_name)
 
-    for wrapper, sym in PROPERTY_WRAPPER_PATTERN.findall(cleaned):
-        if sym not in BUILTIN_TYPES:
+    for wrapper, type_expr in PROPERTY_WRAPPER_PATTERN.findall(cleaned):
+        for sym in _extract_type_names(type_expr):
             referenced.add(sym)
             wrappers.setdefault(wrapper, [])
             if sym not in wrappers[wrapper]:
                 wrappers[wrapper].append(sym)
 
-    for wrapper, sym in PROPERTY_WRAPPER_INIT_PATTERN.findall(cleaned):
-        if sym not in BUILTIN_TYPES:
+    for wrapper, raw_sym in PROPERTY_WRAPPER_INIT_PATTERN.findall(cleaned):
+        for sym in _extract_type_names(raw_sym):
             referenced.add(sym)
             wrappers.setdefault(wrapper, [])
             if sym not in wrappers[wrapper]:
                 wrappers[wrapper].append(sym)
 
-    for sym in TYPE_ANNOTATION_PATTERN.findall(cleaned):
-        if sym not in BUILTIN_TYPES:
+    for raw_sym in ENVIRONMENT_TYPE_PATTERN.findall(cleaned):
+        for sym in _extract_type_names(raw_sym):
+            referenced.add(sym)
+            wrappers.setdefault("Environment", [])
+            if sym not in wrappers["Environment"]:
+                wrappers["Environment"].append(sym)
+
+    for type_expr in TYPE_ANNOTATION_PATTERN.findall(cleaned):
+        for sym in _extract_type_names(type_expr):
             referenced.add(sym)
 
     for conf_list in CONFORMANCE_PATTERN.findall(cleaned):
-        for part in conf_list.split(","):
-            token = re.sub(r"<.*>", "", part).strip().split(".")[-1]
-            if re.match(r"^[A-Z][A-Za-z0-9_]*$", token) and token not in BUILTIN_TYPES:
-                referenced.add(token)
-
-    for sym in INIT_CALL_PATTERN.findall(cleaned):
-        if sym not in BUILTIN_TYPES:
+        for sym in _extract_type_names(conf_list):
             referenced.add(sym)
 
-    # Remove self-declared symbols from external references
+    for raw_sym in INIT_CALL_PATTERN.findall(cleaned):
+        for sym in _extract_type_names(raw_sym):
+            referenced.add(sym)
+
+    # Remove self-declared symbols from external references (keep extended types so their base decl is resolved)
     declared_set = set(declared)
     referenced -= declared_set
 
-    return sorted(declared_set), referenced, wrappers
-
-
-def detect_parser_mode() -> str:
-    """Report parser engine. Uses deterministic AST/symbol parser; SwiftSyntax if explicitly available."""
-    if shutil.which("swift-syntax-extractor"):
-        return "swift-syntax"
-    return "deterministic-swift-ast"
+    return sorted(declared_set), sorted(set(extended)), referenced, wrappers
 
 
 def get_changed_swift_files(repo: Path, diff_spec: str) -> list[str]:
     """Return sorted relative paths of changed .swift files for a git diff spec."""
     if diff_spec == "--staged":
-        cmd = ["git", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=ACMR"]
+        cmd = ["git", "-C", str(repo), "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]
     elif diff_spec == "--working":
-        cmd = ["git", "-C", str(repo), "diff", "--name-only", "--diff-filter=ACMR"]
-    elif ".." in diff_spec:
-        cmd = ["git", "-C", str(repo), "diff", "--name-only", "--diff-filter=ACMR", diff_spec]
+        cmd = ["git", "-C", str(repo), "diff", "--name-only", "-z", "--diff-filter=ACMR"]
     else:
-        # Single commit SHA or ref
-        cmd = ["git", "-C", str(repo), "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=ACMR", diff_spec]
+        if diff_spec.startswith("-"):
+            raise ValueError(
+                f"Invalid diff spec '{diff_spec}': only '--staged' and '--working' may start with '-'."
+            )
+        if ".." in diff_spec:
+            cmd = [
+                "git",
+                "-C",
+                str(repo),
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=ACMR",
+                "--end-of-options",
+                diff_spec,
+            ]
+        else:
+            cmd = [
+                "git",
+                "-C",
+                str(repo),
+                "diff-tree",
+                "--root",
+                "-m",
+                "--no-commit-id",
+                "--name-only",
+                "-z",
+                "-r",
+                "--diff-filter=ACMR",
+                "--end-of-options",
+                diff_spec,
+            ]
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    raw_paths = [p for p in proc.stdout.split("\0") if p]
     files = [
-        line.strip()
-        for line in proc.stdout.splitlines()
-        if line.strip().endswith(".swift") and (repo / line.strip()).is_file()
+        p
+        for p in raw_paths
+        if p.endswith(".swift") and (repo / p).is_file()
     ]
     return sorted(set(files))
 
@@ -334,17 +493,26 @@ def iter_swift_files(repo: Path) -> list[Path]:
     return results
 
 
-def extract_snippet(lines: list[str], start_index: int, max_lines: int = 45) -> str:
-    """Extract a balanced declaration snippet starting at start_index."""
-    end = min(len(lines), start_index + max_lines)
+def extract_snippet(
+    raw_lines: list[str],
+    cleaned_lines: list[str],
+    start_index: int,
+    kind: str,
+    max_lines: int = 45,
+) -> str:
+    """Extract a balanced declaration snippet using comment/string-stripped lines for brace counting."""
+    if kind == "typealias":
+        return raw_lines[start_index].rstrip()
+
+    end = min(len(raw_lines), start_index + max_lines)
     snippet_lines: list[str] = []
     brace_depth = 0
     seen_open = False
     for idx in range(start_index, end):
-        line = lines[idx]
-        snippet_lines.append(line)
-        opens = line.count("{")
-        closes = line.count("}")
+        snippet_lines.append(raw_lines[idx])
+        c_line = cleaned_lines[idx] if idx < len(cleaned_lines) else ""
+        opens = c_line.count("{")
+        closes = c_line.count("}")
         if opens > 0:
             seen_open = True
         brace_depth += opens - closes
@@ -353,13 +521,26 @@ def extract_snippet(lines: list[str], start_index: int, max_lines: int = 45) -> 
     return "\n".join(snippet_lines).rstrip()
 
 
-def index_repo_definitions(
-    repo: Path, target_symbols: set[str], exclude_paths: set[str]
-) -> dict[str, list[SymbolDefinition]]:
-    """Scan Swift files in repo and locate definitions for target_symbols."""
-    found: dict[str, list[SymbolDefinition]] = {}
-    if not target_symbols:
-        return found
+def scan_repo(
+    repo: Path,
+    target_symbols: set[str],
+    declared_in_changed: set[str],
+    exclude_paths: set[str],
+    max_callers_per_symbol: int = 5,
+) -> tuple[dict[str, list[SymbolDefinition]], list[ReverseReference]]:
+    """Single repo walk to resolve outgoing definitions/extensions and incoming callers."""
+    found_defs: dict[str, list[SymbolDefinition]] = {}
+    reverse_refs: list[ReverseReference] = []
+    caller_counts: dict[str, int] = {}
+
+    if not target_symbols and not declared_in_changed:
+        return found_defs, reverse_refs
+
+    caller_patterns = {
+        sym: re.compile(rf"\b{re.escape(sym)}\b")
+        for sym in sorted(declared_in_changed)
+        if sym not in BUILTIN_TYPES
+    }
 
     for path in iter_swift_files(repo):
         rel = path.relative_to(repo).as_posix()
@@ -370,40 +551,74 @@ def index_repo_definitions(
         except OSError:
             continue
 
-        # Fast pre-filter before line-by-line regex
-        if not any(sym in text for sym in target_symbols):
+        needs_def = any(sym in text for sym in target_symbols)
+        needs_caller = any(
+            sym in text and caller_counts.get(sym, 0) < max_callers_per_symbol
+            for sym in caller_patterns
+        )
+        if not needs_def and not needs_caller:
             continue
 
-        lines = text.splitlines()
-        for idx, line in enumerate(lines):
-            m = DECL_PATTERN.match(line)
-            if not m:
-                continue
-            kind, name = m.group(1), m.group(2)
-            if name not in target_symbols:
-                continue
-            snippet = extract_snippet(lines, idx)
-            defn = SymbolDefinition(
-                name=name,
-                kind=kind,
-                path=rel,
-                line=idx + 1,
-                role=classify_role(name, kind=kind),
-                snippet=snippet,
-                estimated_tokens=estimate_tokens(snippet),
-            )
-            found.setdefault(name, []).append(defn)
+        raw_lines = text.splitlines()
+        cleaned = strip_comments_and_strings(text)
+        cleaned_lines = cleaned.splitlines()
 
-    return found
+        if needs_def:
+            for idx, c_line in enumerate(cleaned_lines):
+                m = DECL_PATTERN.match(c_line)
+                if not m:
+                    continue
+                kind, raw_name = m.group(1), m.group(2)
+                name = raw_name.split(".")[-1]
+                if name not in target_symbols:
+                    continue
+                snippet = extract_snippet(raw_lines, cleaned_lines, idx, kind=kind)
+                defn = SymbolDefinition(
+                    name=name,
+                    kind=kind,
+                    path=rel,
+                    line=idx + 1,
+                    role=classify_role(name, kind=kind),
+                    snippet=snippet,
+                    estimated_tokens=estimate_tokens(snippet),
+                )
+                found_defs.setdefault(name, []).append(defn)
+
+        if needs_caller:
+            for sym, pat in caller_patterns.items():
+                if caller_counts.get(sym, 0) >= max_callers_per_symbol:
+                    continue
+                for idx, c_line in enumerate(cleaned_lines):
+                    if pat.search(c_line):
+                        start = max(0, idx - 1)
+                        end = min(len(raw_lines), idx + 3)
+                        snippet = "\n".join(raw_lines[start:end]).rstrip()
+                        reverse_refs.append(
+                            ReverseReference(
+                                symbol=sym,
+                                caller_path=rel,
+                                line=idx + 1,
+                                snippet=snippet,
+                                estimated_tokens=estimate_tokens(snippet),
+                            )
+                        )
+                        caller_counts[sym] = caller_counts.get(sym, 0) + 1
+                        break
+
+    return found_defs, reverse_refs
 
 
 def pack_context(
     repo: Path,
     diff_spec: str,
     token_budget: int = 12000,
-    max_definitions_per_symbol: int = 2,
+    max_definitions_per_symbol: int = 3,
+    max_callers_per_symbol: int = 5,
     changed_files_override: list[str] | None = None,
 ) -> ContextBundle:
+    if token_budget < 0:
+        raise ValueError(f"token_budget must be non-negative, got {token_budget}")
+
     repo = repo.resolve()
     changed_paths = (
         sorted(changed_files_override)
@@ -413,28 +628,36 @@ def pack_context(
 
     changed_summaries: list[ChangedFileSummary] = []
     all_referenced: set[str] = set()
+    all_declared: set[str] = set()
     wrapper_roles: dict[str, str] = {}
 
     for rel in changed_paths:
         full_path = repo / rel
         source = full_path.read_text(encoding="utf-8", errors="ignore")
-        declared, referenced, wrappers = extract_file_symbols(source)
+        declared, extended, referenced, wrappers = extract_file_symbols(source)
         changed_summaries.append(
             ChangedFileSummary(
                 path=rel,
                 declared_symbols=declared,
+                extended_symbols=extended,
                 referenced_symbols=sorted(referenced),
                 wrapper_references=wrappers,
             )
         )
+        all_declared.update(declared)
         all_referenced.update(referenced)
         for wrapper, syms in wrappers.items():
             for sym in syms:
                 wrapper_roles[sym] = wrapper
 
-    definitions_map = index_repo_definitions(repo, all_referenced, set(changed_paths))
+    definitions_map, raw_reverse_refs = scan_repo(
+        repo=repo,
+        target_symbols=all_referenced,
+        declared_in_changed=all_declared,
+        exclude_paths=set(changed_paths),
+        max_callers_per_symbol=max_callers_per_symbol,
+    )
 
-    # Prioritize ViewModels, coordinators, protocols, repositories, child views
     role_priority = {
         "view_model": 0,
         "coordinator": 1,
@@ -444,6 +667,7 @@ def pack_context(
         "service": 5,
         "store": 5,
         "controller": 6,
+        "extension": 7,
     }
 
     candidates: list[SymbolDefinition] = []
@@ -454,33 +678,54 @@ def pack_context(
         if not defs:
             unresolved.append(sym)
             continue
+        # Put primary declarations before extensions for the same symbol
+        defs.sort(key=lambda d: (1 if d.kind == "extension" else 0, d.path, d.line))
         for d in defs[:max_definitions_per_symbol]:
-            if sym in wrapper_roles:
+            if sym in wrapper_roles and d.kind != "extension":
                 d.role = classify_role(sym, kind=d.kind, wrapper=wrapper_roles[sym])
             candidates.append(d)
 
     candidates.sort(key=lambda d: (role_priority.get(d.role, 10), d.name, d.path, d.line))
+    raw_reverse_refs.sort(key=lambda r: (r.symbol, r.caller_path, r.line))
 
-    selected: list[SymbolDefinition] = []
-    used_tokens = 0
-    truncated = False
+    # Account for base metadata tokens
+    base_meta = {
+        "repo": str(repo),
+        "diff_spec": diff_spec,
+        "changed_files": [asdict(cf) for cf in changed_summaries],
+        "unresolved_symbols": unresolved,
+    }
+    used_tokens = estimate_tokens(json.dumps(base_meta))
+    truncated = used_tokens > token_budget
 
+    selected_defs: list[SymbolDefinition] = []
     for defn in candidates:
-        if used_tokens + defn.estimated_tokens > token_budget:
+        entry_tokens = defn.estimated_tokens + estimate_tokens(f"{defn.name} {defn.kind} {defn.path}:{defn.line}")
+        if used_tokens + entry_tokens > token_budget:
             truncated = True
             continue
-        selected.append(defn)
-        used_tokens += defn.estimated_tokens
+        selected_defs.append(defn)
+        used_tokens += entry_tokens
+
+    selected_reverse: list[ReverseReference] = []
+    for ref in raw_reverse_refs:
+        entry_tokens = ref.estimated_tokens + estimate_tokens(f"{ref.symbol} {ref.caller_path}:{ref.line}")
+        if used_tokens + entry_tokens > token_budget:
+            truncated = True
+            continue
+        selected_reverse.append(ref)
+        used_tokens += entry_tokens
 
     return ContextBundle(
         repo=str(repo),
         diff_spec=diff_spec,
-        parser_mode=detect_parser_mode(),
+        parser_mode="deterministic-swift-ast",
         token_budget=token_budget,
         estimated_tokens=used_tokens,
         truncated=truncated,
         changed_files=changed_summaries,
-        resolved_definitions=selected,
+        resolved_definitions=selected_defs,
+        reverse_references=selected_reverse,
         unresolved_symbols=unresolved,
     )
 
@@ -504,6 +749,8 @@ def render_markdown(bundle: ContextBundle) -> str:
             lines.append(f"- `{cf.path}`")
             if cf.declared_symbols:
                 lines.append(f"  - Declared: {', '.join(f'`{s}`' for s in cf.declared_symbols)}")
+            if cf.extended_symbols:
+                lines.append(f"  - Extended: {', '.join(f'`{s}`' for s in cf.extended_symbols)}")
             if cf.wrapper_references:
                 wrapper_desc = "; ".join(
                     f"@{w}: {', '.join(syms)}" for w, syms in sorted(cf.wrapper_references.items())
@@ -520,6 +767,16 @@ def render_markdown(bundle: ContextBundle) -> str:
             lines.append("")
             lines.append("```swift")
             lines.append(d.snippet)
+            lines.append("```")
+            lines.append("")
+
+    if bundle.reverse_references:
+        lines.extend(["## Reverse References (Callers / Parent Views)", ""])
+        for r in bundle.reverse_references:
+            lines.append(f"### `{r.symbol}` referenced in `{r.caller_path}:{r.line}`")
+            lines.append("")
+            lines.append("```swift")
+            lines.append(r.snippet)
             lines.append("```")
             lines.append("")
 
@@ -549,11 +806,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", help="Optional output file path.")
     args = parser.parse_args(argv)
 
-    bundle = pack_context(
-        repo=Path(args.repo),
-        diff_spec=args.diff,
-        token_budget=args.token_budget,
-    )
+    try:
+        bundle = pack_context(
+            repo=Path(args.repo),
+            diff_spec=args.diff,
+            token_budget=args.token_budget,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     if args.format == "json":
         rendered = json.dumps(asdict(bundle), indent=2) + "\n"

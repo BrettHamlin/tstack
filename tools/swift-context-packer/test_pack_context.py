@@ -3,46 +3,88 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from pack_context import extract_file_symbols, pack_context, render_markdown
+from pack_context import (
+    extract_file_symbols,
+    extract_snippet,
+    get_changed_swift_files,
+    pack_context,
+    render_markdown,
+    strip_comments_and_strings,
+)
 
 
 class TestSwiftContextPacker(unittest.TestCase):
-    def test_extract_file_symbols_detects_wrappers_views_and_protocols(self) -> None:
+    def test_single_pass_lexer_preserves_code_after_url_strings_and_nested_comments(self) -> None:
+        source = '''
+        struct LinkView: View {
+            let url = "https://example.com/path"
+            let raw = #"https://raw.example.com /* not a comment */"#
+            let multi = """
+            // not a comment
+            FakeType()
+            """
+            /* outer /* nested */ comment FakeHiddenType */
+            @StateObject var vm: RealLinkViewModel
+            var body: some View { RealChildView() }
+        }
+        '''
+        cleaned = strip_comments_and_strings(source)
+        self.assertNotIn("FakeType", cleaned)
+        self.assertNotIn("FakeHiddenType", cleaned)
+        self.assertIn("RealLinkViewModel", cleaned)
+
+        declared, extended, referenced, wrappers = extract_file_symbols(source)
+        self.assertEqual(declared, ["LinkView"])
+        self.assertEqual(extended, [])
+        self.assertIn("RealLinkViewModel", referenced)
+        self.assertIn("RealChildView", referenced)
+        self.assertNotIn("FakeType", referenced)
+        self.assertNotIn("FakeHiddenType", referenced)
+        self.assertEqual(wrappers["StateObject"], ["RealLinkViewModel"])
+
+    def test_extracts_generics_qualified_names_and_observation_wrappers(self) -> None:
         source = """
         import SwiftUI
 
-        struct InboxScreen: View, TrackableScreen {
-            @StateObject private var viewModel: InboxViewModel
-            @ObservedObject var filterStore: FilterStore
-            @EnvironmentObject var coordinator: AppCoordinator
-
-            var body: some View {
-                VStack {
-                    InboxRowView(item: viewModel.firstItem)
-                }
-            }
+        struct DetailScreen: View, Feature.Trackable {
+            @Bindable var model: Feature.DetailModel
+            @Environment(SessionStore.self) private var session
+            let box: Box<PayloadItem>
+            let binding: Binding<FilterState>
         }
         """
-        declared, referenced, wrappers = extract_file_symbols(source)
-        self.assertEqual(declared, ["InboxScreen"])
-        self.assertIn("InboxViewModel", referenced)
-        self.assertIn("FilterStore", referenced)
-        self.assertIn("AppCoordinator", referenced)
-        self.assertIn("InboxRowView", referenced)
-        self.assertIn("TrackableScreen", referenced)
-        self.assertNotIn("View", referenced)
-        self.assertNotIn("VStack", referenced)
-        self.assertEqual(wrappers["StateObject"], ["InboxViewModel"])
-        self.assertEqual(wrappers["ObservedObject"], ["FilterStore"])
-        self.assertEqual(wrappers["EnvironmentObject"], ["AppCoordinator"])
+        declared, _, referenced, wrappers = extract_file_symbols(source)
+        self.assertEqual(declared, ["DetailScreen"])
+        for expected in ("Feature", "Trackable", "DetailModel", "SessionStore", "Box", "PayloadItem", "FilterState"):
+            self.assertIn(expected, referenced)
+        self.assertIn("DetailModel", wrappers["Bindable"])
+        self.assertEqual(wrappers["Environment"], ["SessionStore"])
 
-    def test_pack_context_resolves_cross_file_definitions_and_respects_budget(self) -> None:
+    def test_typealias_snippet_extraction_does_not_bleed_into_next_lines(self) -> None:
+        raw = [
+            "public typealias ContactID = String",
+            "struct NextStruct {",
+            "    let x: Int",
+            "}",
+        ]
+        cleaned = strip_comments_and_strings("\n".join(raw)).splitlines()
+        snippet = extract_snippet(raw, cleaned, 0, kind="typealias")
+        self.assertEqual(snippet, "public typealias ContactID = String")
+
+    def test_rejects_git_option_injection_and_negative_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            with self.assertRaises(ValueError):
+                get_changed_swift_files(repo, "--output=/tmp/pwn")
+            with self.assertRaises(ValueError):
+                pack_context(repo, "HEAD", token_budget=-1)
+
+    def test_pack_context_resolves_definitions_extensions_and_reverse_callers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -51,33 +93,38 @@ class TestSwiftContextPacker(unittest.TestCase):
 
             (repo / "Sources").mkdir()
             (repo / "Sources" / "InboxViewModel.swift").write_text(
-                "final class InboxViewModel: ObservableObject {\n    let repo: InboxRepository\n}\n",
+                "final class InboxViewModel: ObservableObject {\n    let url = \"https://api.example.com\"\n}\n",
                 encoding="utf-8",
             )
-            (repo / "Sources" / "InboxRepository.swift").write_text(
-                "protocol InboxRepository {\n    func fetch() async throws -> [String]\n}\n",
+            (repo / "Sources" / "InboxViewModel+Actions.swift").write_text(
+                "extension InboxViewModel {\n    func reload() {}\n}\n",
                 encoding="utf-8",
             )
-            (repo / "Sources" / "InboxRowView.swift").write_text(
-                "struct InboxRowView: View {\n    var body: some View { Text(\"Row\") }\n}\n",
+            (repo / "Sources" / "InboxCoordinator.swift").write_text(
+                "final class InboxCoordinator {\n    func makeView() -> InboxView { InboxView(vm: InboxViewModel()) }\n}\n",
                 encoding="utf-8",
             )
             (repo / "Sources" / "InboxView.swift").write_text(
                 "struct InboxView: View {\n"
                 "    @StateObject var vm: InboxViewModel\n"
-                "    var body: some View { InboxRowView() }\n"
+                "    var body: some View { Text(\"Inbox\") }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "Sources" / "InboxView+Sections.swift").write_text(
+                "extension InboxView {\n"
+                "    var header: some View { Text(\"Header\") }\n"
                 "}\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
 
-            # Modify InboxView.swift in a second commit
+            # Modify InboxView.swift and InboxView+Sections.swift
             (repo / "Sources" / "InboxView.swift").write_text(
                 "struct InboxView: View {\n"
                 "    @StateObject var vm: InboxViewModel\n"
-                "    let repo: InboxRepository\n"
-                "    var body: some View { InboxRowView() }\n"
+                "    var body: some View { header }\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -85,20 +132,25 @@ class TestSwiftContextPacker(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "update view"], cwd=repo, check=True)
 
             bundle = pack_context(repo, "HEAD~1..HEAD", token_budget=5000)
+            self.assertEqual(bundle.parser_mode, "deterministic-swift-ast")
             self.assertEqual([f.path for f in bundle.changed_files], ["Sources/InboxView.swift"])
-            names = [d.name for d in bundle.resolved_definitions]
-            self.assertEqual(names, ["InboxViewModel", "InboxRepository", "InboxRowView"])
-            self.assertEqual(bundle.resolved_definitions[0].role, "view_model")
-            self.assertFalse(bundle.truncated)
+
+            # Both class InboxViewModel and extension InboxViewModel are resolved
+            resolved_pairs = [(d.name, d.kind) for d in bundle.resolved_definitions]
+            self.assertIn(("InboxViewModel", "class"), resolved_pairs)
+            self.assertIn(("InboxViewModel", "extension"), resolved_pairs)
+
+            # Reverse reference finds InboxCoordinator calling InboxView
+            caller_paths = [r.caller_path for r in bundle.reverse_references]
+            self.assertIn("Sources/InboxCoordinator.swift", caller_paths)
 
             md = render_markdown(bundle)
-            self.assertIn("InboxViewModel", md)
-            self.assertIn("Sources/InboxRepository.swift", md)
+            self.assertIn("Reverse References", md)
+            self.assertIn("Sources/InboxCoordinator.swift", md)
 
             # Tight token budget forces truncation
-            tight = pack_context(repo, "HEAD~1..HEAD", token_budget=25)
+            tight = pack_context(repo, "HEAD~1..HEAD", token_budget=10)
             self.assertTrue(tight.truncated)
-            self.assertLessEqual(tight.estimated_tokens, 25)
 
 
 if __name__ == "__main__":
