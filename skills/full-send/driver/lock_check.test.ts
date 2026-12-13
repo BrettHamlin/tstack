@@ -625,7 +625,7 @@ describe("L3 lock check on fullsend start", () => {
       const parsed2 = JSON.parse(stdout2) as { status: string; question: string };
       expect(parsed2.status).toBe("refused");
       expect(parsed2.question).toContain(EXPECTED_UNLOCKED_PHRASE);
-      expect(stderr2).toContain("warning: fullsend_run_report(refused) failed (unreachable):");
+      expect(stderr2).toBe("warning: fullsend_run_report(refused) failed (unreachable): T3 unreachable: ECONNREFUSED\n");
       expect(reports2).toEqual([
         {
           status: "refused",
