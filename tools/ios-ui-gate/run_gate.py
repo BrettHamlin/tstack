@@ -179,7 +179,7 @@ def run_stage_contract(
                 "status": "BLOCK",
                 "required": mode == "new-feature",
                 "path": str(contract_path),
-                "featureId": data.get("featureId"),
+                "featureId": data.get("featureId") if isinstance(data, dict) else None,
                 "errors": errors,
             },
             reasons,
