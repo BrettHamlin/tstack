@@ -13,6 +13,7 @@ import {
   writeWorkerMeta,
 } from "./journal.ts";
 import { runStartLockCheck } from "./lock_check.ts";
+import { runLockRepo } from "./lock_repo.ts";
 import { type PipelineOptions, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
@@ -81,6 +82,10 @@ const INTERNAL_RUN_OPTIONS: OptionsConfig = {
   lock: { type: "string" },
   "mcp-url": { type: "string" },
   "project-id": { type: "string" },
+  help: { type: "boolean", short: "h" },
+};
+
+const LOCK_REPO_OPTIONS: OptionsConfig = {
   help: { type: "boolean", short: "h" },
 };
 
@@ -188,6 +193,7 @@ function usage(): string {
     "  fullsend resume <run-id> [--answer <text> | --answer-file <path>] [--extend-limit <N>] [--proof-cmd <cmd>...] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend report <run-id> [--state-dir <dir>] [--json]",
     "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
+    "  fullsend lock-repo <owner/repo>",
     "",
     "Notes:",
     "  - --base-sha defaults to local git HEAD; when starting from a feature checkout away from the PR merge base, pass --base-sha <merge-base-sha>.",
@@ -196,6 +202,7 @@ function usage(): string {
 }
 
 export interface CliExecutionOverrides {
+  readonly env?: Record<string, string | undefined>;
   readonly pipeline?: Partial<PipelineOptions>;
   readonly httpRequest?: HttpRequestFn;
   readonly agentTokenResolver?: AgentTokenResolver;
@@ -269,13 +276,48 @@ export async function runCli(
   argv: ReadonlyArray<string>,
   overrides?: CliExecutionOverrides,
 ): Promise<number> {
+  const stdoutWrite = overrides?.stdoutWrite ?? ((chunk: string) => process.stdout.write(chunk));
+  const stderrWrite = overrides?.stderrWrite ?? ((chunk: string) => process.stderr.write(chunk));
+  const writeHelp = () => {
+    if (overrides?.stdoutWrite) {
+      overrides.stdoutWrite(`${usage()}\n`);
+    } else {
+      console.log(usage());
+    }
+  };
   const sub = argv[0];
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
-    console.log(usage());
+    writeHelp();
     return 0;
   }
 
   const rest = argv.slice(1);
+
+  if (sub === "lock-repo") {
+    const { values, positionals } = parseSubcommandArgs(rest, LOCK_REPO_OPTIONS, true);
+    if (values.help === true) {
+      writeHelp();
+      return 0;
+    }
+    if (positionals.length !== 1) {
+      const msg =
+        positionals.length === 0
+          ? "lock-repo requires <owner/repo>."
+          : `lock-repo takes exactly one <owner/repo> argument; unexpected: ${positionals.slice(1).join(" ")}`;
+      stderrWrite(`fullsend: ${msg}\n`);
+      return 1;
+    }
+    const cliEnv = overrides?.env ?? overrides?.pipeline?.env ?? process.env;
+    return runLockRepo({
+      repoSlug: positionals[0]!,
+      env: cliEnv,
+      httpRequest: overrides?.httpRequest,
+      agentTokenResolver: overrides?.agentTokenResolver,
+      ghAuthToken: overrides?.ghAuthToken,
+      stdoutWrite,
+      stderrWrite,
+    });
+  }
 
   if (sub === "preflight") {
     const { values } = parseSubcommandArgs(rest, PREFLIGHT_OPTIONS, false);
@@ -322,14 +364,12 @@ export async function runCli(
       return 0;
     }
     const asJson = values.json === true;
-    const cliEnv = overrides?.pipeline?.env ?? process.env;
+    const cliEnv = overrides?.env ?? overrides?.pipeline?.env ?? process.env;
     const stateDir = resolveStateDir(strOpt(values, "state-dir"), cliEnv);
     const lockPath = strOpt(values, "lock");
     const mcpUrl = strOpt(values, "mcp-url");
     const projectId = strOpt(values, "project-id");
     const requestFile = strOpt(values, "request-file");
-    const stdoutWrite = overrides?.stdoutWrite ?? ((chunk: string) => process.stdout.write(chunk));
-    const stderrWrite = overrides?.stderrWrite ?? ((chunk: string) => process.stderr.write(chunk));
 
     if (requestFile !== undefined && positionals.length > 0) {
       throw new Error("Pass either a positional request string or --request-file, not both.");

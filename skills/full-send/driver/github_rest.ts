@@ -10,6 +10,7 @@ export interface RulesetBypassActor {
   readonly bypass_mode: string;
 }
 
+export const L1_RULESET_NAME = "fullsend-lock" as const;
 export const L1_APP_BYPASS_ACTOR_TYPE = "Integration" as const;
 export const L1_APP_BYPASS_MODE = "always" as const;
 
@@ -18,6 +19,20 @@ export const L1_ADMIN_BYPASS_ACTOR: RulesetBypassActor = {
   actor_id: 5,
   bypass_mode: "pull_request",
 };
+
+export interface L1RulesetPayload {
+  readonly name: typeof L1_RULESET_NAME;
+  readonly target: "branch";
+  readonly enforcement: "active";
+  readonly conditions: {
+    readonly ref_name: {
+      readonly include: readonly ["~DEFAULT_BRANCH"];
+      readonly exclude: readonly [];
+    };
+  };
+  readonly rules: readonly [{ readonly type: "update" }];
+  readonly bypass_actors: readonly [RulesetBypassActor, RulesetBypassActor];
+}
 
 export function parseNumericAppId(appId: string | undefined): number | null {
   if (typeof appId !== "string") return null;
@@ -38,6 +53,22 @@ export function buildL1AppBypassActor(appId: number): RulesetBypassActor {
 
 export function buildL1ExpectedBypassActors(appId: number): readonly [RulesetBypassActor, RulesetBypassActor] {
   return [buildL1AppBypassActor(appId), L1_ADMIN_BYPASS_ACTOR];
+}
+
+export function buildL1RulesetPayload(appId: number): L1RulesetPayload {
+  return {
+    name: L1_RULESET_NAME,
+    target: "branch",
+    enforcement: "active",
+    conditions: {
+      ref_name: {
+        include: ["~DEFAULT_BRANCH"],
+        exclude: [],
+      },
+    },
+    rules: [{ type: "update" }],
+    bypass_actors: [...buildL1ExpectedBypassActors(appId)],
+  };
 }
 
 function isSameBypassActor(actual: unknown, expected: RulesetBypassActor): boolean {
