@@ -324,6 +324,22 @@ class TestRunGate(unittest.TestCase):
             self.assertTrue((out_dir / "gate-receipt.json").is_file())
             self.assertTrue((out_dir / "gate-receipt.md").is_file())
 
+    def test_invalid_utf8_contract_writes_block_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_contract = root / "feature-contract.json"
+            bad_contract.write_bytes(b"\xff\xfe")
+            out_dir = root / "out"
+            receipt = run_gate.run_gate(
+                mode="new-feature",
+                contract_path=bad_contract,
+                out_dir=out_dir,
+            )
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertEqual(receipt["stages"]["contract"]["status"], "BLOCK")
+            self.assertTrue((out_dir / "gate-receipt.json").is_file())
+            self.assertTrue((out_dir / "gate-receipt.md").is_file())
+
 
 class TestReplayHistory(unittest.TestCase):
     def test_replay_commits(self) -> None:

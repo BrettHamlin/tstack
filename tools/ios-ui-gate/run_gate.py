@@ -153,7 +153,7 @@ def run_stage_contract(
 
     try:
         data = json.loads(contract_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         msg = f"contract: failed to parse JSON: {exc}"
         reasons.append(msg)
         return (
