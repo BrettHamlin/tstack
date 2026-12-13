@@ -169,12 +169,12 @@ describe("L3 lock check on fullsend start", () => {
         }),
         "utf8",
       );
-      for (const [cfgPath, repoSlug, permissions] of [
-        [unlockedCfg, "Owner/Unlocked", { admin: true, push: true }],
-        [unlockedCfg, "Owner/Unlocked", { push: true }],
-        [unlockedCfg, "Owner/Unlocked", undefined],
-        [lockedCfg, "Owner/Locked", { admin: true }],
-        [lockedCfg, "Owner/Locked", {}],
+      for (const [cfgPath, repoSlug, permissions, observed] of [
+        [unlockedCfg, "Owner/Unlocked", { admin: true, push: true }, "true"],
+        [unlockedCfg, "Owner/Unlocked", { push: true }, "missing"],
+        [unlockedCfg, "Owner/Unlocked", undefined, "missing"],
+        [lockedCfg, "Owner/Locked", { admin: true }, "true"],
+        [lockedCfg, "Owner/Locked", {}, "missing"],
       ] as const) {
         const repoBody: Record<string, unknown> = { default_branch: "main" };
         if (permissions !== undefined) repoBody.permissions = permissions;
@@ -185,7 +185,9 @@ describe("L3 lock check on fullsend start", () => {
         });
         expect(res.ok).toBe(false);
         if (!res.ok) {
-          expect(res.question).toContain("permissions.admin == false");
+          expect(res.question).toBe(
+            `Cannot start full-send for ${repoSlug}: the agent GitHub token must have \`permissions.admin == false\` (observed: ${observed}). Switch to the non-admin agent token and re-run \`fullsend start\`.`,
+          );
           expect(res.question).not.toContain(EXPECTED_UNLOCKED_PHRASE);
         }
       }
@@ -230,7 +232,9 @@ describe("L3 lock check on fullsend start", () => {
       });
       expect(loopRes.ok).toBe(false);
       if (!loopRes.ok) {
-        expect(loopRes.question).toContain("pagination loop");
+        expect(loopRes.question).toBe(
+          "Cannot start full-send for Owner/Loop: detected a pagination loop while reading branch rules for 'main' at 'https://api.github.com/repos/Owner/Loop/rules/branches/main?page=2'. Verify the GitHub API endpoint and re-run `fullsend start`.",
+        );
         expect(loopRes.question).not.toContain(EXPECTED_UNLOCKED_PHRASE);
       }
     });
