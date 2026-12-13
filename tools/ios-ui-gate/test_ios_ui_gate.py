@@ -224,6 +224,89 @@ class TestRunGate(unittest.TestCase):
             self.assertEqual(receipt["stages"]["visual"]["status"], "BLOCK")
             self.assertTrue(any("failed diff" in r for r in receipt["failureReasons"]))
 
+    def test_missing_snapshots_dir_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist"
+            receipt = run_gate.run_gate(mode="existing-feature", snapshots_dir=missing)
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertEqual(receipt["stages"]["visual"]["status"], "BLOCK")
+            self.assertTrue(any("does not exist" in r for r in receipt["failureReasons"]))
+
+    def test_unpaired_snapshot_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snaps = Path(tmp) / "snaps"
+            (snaps / "before").mkdir(parents=True)
+            (snaps / "after").mkdir(parents=True)
+            _solid_png(snaps / "before" / "card.png", 10, 20, 30)
+            _solid_png(snaps / "after" / "card.png", 10, 20, 30)
+            _solid_png(snaps / "before" / "orphan.png", 10, 20, 30)
+            receipt = run_gate.run_gate(mode="existing-feature", snapshots_dir=snaps)
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertEqual(receipt["stages"]["visual"]["status"], "BLOCK")
+            self.assertTrue(any("unpaired snapshot" in r and "orphan.png" in r for r in receipt["failureReasons"]))
+
+    def test_empty_snapshots_dir_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snaps = Path(tmp) / "empty_snaps"
+            snaps.mkdir()
+            receipt = run_gate.run_gate(mode="existing-feature", snapshots_dir=snaps)
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertEqual(receipt["stages"]["visual"]["status"], "BLOCK")
+            self.assertTrue(any("no snapshot pairs found" in r for r in receipt["failureReasons"]))
+
+    def test_dimension_mismatch_has_distinct_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snaps = Path(tmp) / "snaps"
+            snaps.mkdir()
+            _solid_png(snaps / "home.before.png", 10, 20, 30, width=8, height=8)
+            _solid_png(snaps / "home.after.png", 10, 20, 30, width=16, height=8)
+            receipt = run_gate.run_gate(mode="existing-feature", snapshots_dir=snaps)
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertTrue(any("dimension mismatch" in r for r in receipt["failureReasons"]))
+
+    def test_zero_stages_ran_blocks(self) -> None:
+        receipt = run_gate.run_gate(mode="existing-feature")
+        self.assertEqual(receipt["verdict"], "BLOCK")
+        self.assertTrue(any("no_verification_stages_ran" in r for r in receipt["failureReasons"]))
+
+    def test_corrupt_png_writes_block_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snaps = root / "snaps"
+            snaps.mkdir()
+            (snaps / "broken.before.png").write_bytes(b"not a png")
+            (snaps / "broken.after.png").write_bytes(b"not a png either")
+            out_dir = root / "out"
+            receipt = run_gate.run_gate(
+                mode="existing-feature",
+                snapshots_dir=snaps,
+                out_dir=out_dir,
+            )
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertEqual(receipt["stages"]["visual"]["status"], "BLOCK")
+            self.assertTrue(any("failed to decode/compare" in r for r in receipt["failureReasons"]))
+            self.assertTrue((out_dir / "gate-receipt.json").is_file())
+            self.assertTrue((out_dir / "gate-receipt.md").is_file())
+            saved = json.loads((out_dir / "gate-receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["verdict"], "BLOCK")
+
+    def test_corrupt_layout_json_writes_block_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_layout = root / "bad-layout.json"
+            bad_layout.write_text("{not valid json", encoding="utf-8")
+            out_dir = root / "out"
+            receipt = run_gate.run_gate(
+                mode="existing-feature",
+                layout_json=bad_layout,
+                out_dir=out_dir,
+            )
+            self.assertEqual(receipt["verdict"], "BLOCK")
+            self.assertEqual(receipt["stages"]["visual"]["status"], "BLOCK")
+            self.assertTrue(any("failed to read/parse layout JSON" in r for r in receipt["failureReasons"]))
+            self.assertTrue((out_dir / "gate-receipt.json").is_file())
+            self.assertTrue((out_dir / "gate-receipt.md").is_file())
+
 
 class TestReplayHistory(unittest.TestCase):
     def test_replay_commits(self) -> None:

@@ -55,8 +55,10 @@ _visual_judge_mod = _load_module(
 )
 
 
-def _discover_snapshot_pairs(snapshots_dir: Path) -> list[tuple[str, Path, Path]]:
-    """Discover (name, baseline_png, candidate_png) pairs in snapshots_dir.
+def _discover_snapshot_pairs(
+    snapshots_dir: Path,
+) -> tuple[list[tuple[str, Path, Path]], list[str]]:
+    """Discover (name, baseline_png, candidate_png) pairs and any unpaired PNGs.
 
     Supports two conventions:
     1. Subdirectories: `before/<name>.png` and `after/<name>.png`
@@ -64,16 +66,21 @@ def _discover_snapshot_pairs(snapshots_dir: Path) -> list[tuple[str, Path, Path]
        or `<name>_before.png` / `<name>_after.png`
     """
     pairs: list[tuple[str, Path, Path]] = []
+    unpaired: list[str] = []
     if not snapshots_dir.is_dir():
-        return pairs
+        return pairs, unpaired
 
     before_dir = snapshots_dir / "before"
     after_dir = snapshots_dir / "after"
-    if before_dir.is_dir() and after_dir.is_dir():
-        before_files = {p.name: p for p in sorted(before_dir.glob("*.png"))}
-        after_files = {p.name: p for p in sorted(after_dir.glob("*.png"))}
+    if before_dir.is_dir() or after_dir.is_dir():
+        before_files = {p.name: p for p in sorted(before_dir.glob("*.png"))} if before_dir.is_dir() else {}
+        after_files = {p.name: p for p in sorted(after_dir.glob("*.png"))} if after_dir.is_dir() else {}
         for name in sorted(set(before_files) & set(after_files)):
             pairs.append((Path(name).stem, before_files[name], after_files[name]))
+        for name in sorted(set(before_files) - set(after_files)):
+            unpaired.append(f"before/{name} (missing matching after/{name})")
+        for name in sorted(set(after_files) - set(before_files)):
+            unpaired.append(f"after/{name} (missing matching before/{name})")
 
     seen = {p[0] for p in pairs}
     for png in sorted(snapshots_dir.glob("*.png")):
@@ -83,10 +90,21 @@ def _discover_snapshot_pairs(snapshots_dir: Path) -> list[tuple[str, Path, Path]
                 stem = fname[: -len(sep)]
                 after_name = stem + sep.replace("before", "after")
                 after_path = snapshots_dir / after_name
-                if after_path.is_file() and stem not in seen:
-                    pairs.append((stem, png, after_path))
-                    seen.add(stem)
-    return pairs
+                if after_path.is_file():
+                    if stem not in seen:
+                        pairs.append((stem, png, after_path))
+                        seen.add(stem)
+                else:
+                    unpaired.append(f"{fname} (missing matching {after_name})")
+        for sep in (".after.png", "_after.png"):
+            if fname.endswith(sep):
+                stem = fname[: -len(sep)]
+                before_name = stem + sep.replace("after", "before")
+                before_path = snapshots_dir / before_name
+                if not before_path.is_file():
+                    unpaired.append(f"{fname} (missing matching {before_name})")
+
+    return pairs, unpaired
 
 
 def run_stage_contract(
@@ -268,45 +286,71 @@ def run_stage_visual(
 
     if snapshots_dir is not None:
         ran_any = True
-        pairs = _discover_snapshot_pairs(snapshots_dir)
-        diff_dir = (out_dir / "diffs") if out_dir is not None else None
-        if diff_dir is not None and pairs:
-            diff_dir.mkdir(parents=True, exist_ok=True)
+        if not snapshots_dir.is_dir():
+            reasons.append(f"visual: snapshots directory does not exist: {snapshots_dir}")
+        else:
+            pairs, unpaired = _discover_snapshot_pairs(snapshots_dir)
+            for item in unpaired:
+                reasons.append(f"visual: unpaired snapshot: {item}")
+            if not pairs:
+                reasons.append(f"visual: no snapshot pairs found in {snapshots_dir}")
 
-        for name, before_path, after_path in pairs:
-            b_img = _visual_judge_mod.load_png(before_path)
-            c_img = _visual_judge_mod.load_png(after_path)
-            diff_out = (diff_dir / f"{name}.diff.png") if diff_dir is not None else None
-            diff_res = _visual_judge_mod.compare_images(
-                b_img,
-                c_img,
-                baseline_path=str(before_path),
-                candidate_path=str(after_path),
-                pixel_threshold=pixel_threshold,
-                perceptual_threshold=perceptual_threshold,
-                max_changed_ratio=max_changed_ratio,
-                diff_out_path=diff_out,
-            )
-            vlm_payload = _visual_judge_mod.build_vlm_review_payload(
-                baseline_path=str(before_path),
-                candidate_path=str(after_path),
-                mode="before-after",
-                diff_result=diff_res,
-                context=f"Snapshot: {name}",
-            )
-            snapshot_results.append(
-                {
-                    "name": name,
-                    "diff": asdict(diff_res),
-                    "vlm_review": vlm_payload,
-                }
-            )
-            if not diff_res.passed:
-                reasons.append(
-                    f"visual: snapshot '{name}' failed diff "
-                    f"(dimensions_match={diff_res.dimensions_match}, "
-                    f"perceptual_changed_ratio={diff_res.perceptual_changed_ratio:.4f} > {max_changed_ratio:.4f})"
+            diff_dir = (out_dir / "diffs") if out_dir is not None else None
+            if diff_dir is not None and pairs:
+                diff_dir.mkdir(parents=True, exist_ok=True)
+
+            for name, before_path, after_path in pairs:
+                try:
+                    b_img = _visual_judge_mod.load_png(before_path)
+                    c_img = _visual_judge_mod.load_png(after_path)
+                    diff_out = (diff_dir / f"{name}.diff.png") if diff_dir is not None else None
+                    diff_res = _visual_judge_mod.compare_images(
+                        b_img,
+                        c_img,
+                        baseline_path=str(before_path),
+                        candidate_path=str(after_path),
+                        pixel_threshold=pixel_threshold,
+                        perceptual_threshold=perceptual_threshold,
+                        max_changed_ratio=max_changed_ratio,
+                        diff_out_path=diff_out,
+                    )
+                except (OSError, ValueError) as exc:
+                    msg = f"visual: failed to decode/compare snapshot '{name}': {exc}"
+                    reasons.append(msg)
+                    snapshot_results.append(
+                        {
+                            "name": name,
+                            "error": str(exc),
+                            "diff": None,
+                            "vlm_review": None,
+                        }
+                    )
+                    continue
+
+                vlm_payload = _visual_judge_mod.build_vlm_review_payload(
+                    baseline_path=str(before_path),
+                    candidate_path=str(after_path),
+                    mode="before-after",
+                    diff_result=diff_res,
+                    context=f"Snapshot: {name}",
                 )
+                snapshot_results.append(
+                    {
+                        "name": name,
+                        "diff": asdict(diff_res),
+                        "vlm_review": vlm_payload,
+                    }
+                )
+                if not diff_res.dimensions_match:
+                    reasons.append(
+                        f"visual: snapshot '{name}' dimension mismatch "
+                        f"(baseline={diff_res.baseline_size}, candidate={diff_res.candidate_size})"
+                    )
+                elif not diff_res.passed:
+                    reasons.append(
+                        f"visual: snapshot '{name}' failed diff "
+                        f"(perceptual_changed_ratio={diff_res.perceptual_changed_ratio:.4f} > {max_changed_ratio:.4f})"
+                    )
 
     if layout_json is not None:
         ran_any = True
@@ -315,13 +359,21 @@ def run_stage_visual(
             reasons.append(msg)
             layout_result = {"passed": False, "error": msg}
         else:
-            raw = json.loads(layout_json.read_text(encoding="utf-8"))
-            layout_result = _visual_judge_mod.audit_layout_tree(raw)
-            if not layout_result["passed"]:
-                for issue in layout_result["issues"]:
-                    reasons.append(
-                        f"layout: [{issue['severity']}] {issue['rule']} on '{issue['node_id']}': {issue['message']}"
-                    )
+            try:
+                raw = json.loads(layout_json.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("layout JSON root must be an object")
+                layout_result = _visual_judge_mod.audit_layout_tree(raw)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                msg = f"layout: failed to read/parse layout JSON at {layout_json}: {exc}"
+                reasons.append(msg)
+                layout_result = {"passed": False, "error": msg}
+            else:
+                if not layout_result["passed"]:
+                    for issue in layout_result["issues"]:
+                        reasons.append(
+                            f"layout: [{issue['severity']}] {issue['rule']} on '{issue['node_id']}': {issue['message']}"
+                        )
 
     if not ran_any:
         status = "SKIP"
@@ -385,6 +437,11 @@ def run_gate(
         out_dir=out_dir,
     )
     failure_reasons.extend(r3)
+
+    if all(s["status"] == "SKIP" for s in (stage1, stage2, stage3)):
+        failure_reasons.append(
+            "gate: no_verification_stages_ran (at least one of --contract, --repo, --snapshots-dir, or --layout-json is required)"
+        )
 
     verdict = "PASS" if not failure_reasons else "BLOCK"
 
