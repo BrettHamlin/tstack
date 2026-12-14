@@ -147,6 +147,38 @@ Every report call has a 10-second timeout. A failed or timed-out report (includi
 - **`scripts/gate check --locked`:** accepts `mergeStateStatus == BLOCKED` only when `mergeable == MERGEABLE`, `reviewDecision` is neither `REVIEW_REQUIRED` nor `CHANGES_REQUESTED`, and every other gate check passes (still rejecting `BEHIND`, `DIRTY`, `DRAFT`, and `UNKNOWN`, retrying `mergeable == UNKNOWN` 3 times before failing).
 - **Unlocked repos:** any repo not in `lockedRepos` keeps the standard `scripts/gate merge` path unchanged.
 
+## Canary Step 0 Suite Variant (`replay-canary --variant step-0`)
+
+Canary Step 0 exercises the live GitHub enforcement stack end-to-end against a throwaway fixture repository under a user account (not an organization) carrying the L1 `update` ruleset on its default branch (`main`). It runs **only when explicitly invoked** — normal `bun test`, CI, `gate record canary`, and bare `skills/full-send/scripts/replay-canary` runs execute only the offline `standard` and `moving_base` replay variants and never touch GitHub or require real credentials.
+
+```sh
+FULLSEND_CANARY_FIXTURE_REPO=<user>/<throwaway-fixture-repo> \
+FULLSEND_GITHUB_APP_ID=6129911 \
+FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH=/Users/<you>/.config/fullsend/fullsend-gate.private-key.pem \
+skills/full-send/scripts/replay-canary --variant step-0 \
+  --agent-token-file /Users/<you>/.config/fullsend/agent-token \
+  --admin-token-file /Users/<you>/.config/fullsend/admin-token \
+  [--app-installation-id <installation-id>] [--json]
+```
+
+- **Required credentials & inputs (validated before any network, `gh`, `git`, or `gate` call):**
+  - **Fixture repository (`fixtureRepo`):** `--fixture-repo <user/repo>` or `FULLSEND_CANARY_FIXTURE_REPO` — a throwaway repository under a GitHub user account (`owner.type !== "Organization"`) locked with the L1 `update` ruleset.
+  - **`fullsend-gate` App private key (`appPrivateKey`):** `--app-private-key <path>`, `FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH`, or `githubApp.privateKeyPath` in `~/.config/tstack-fullsend/config.json` (mode `0600`, absolute path outside all git repositories), paired with numeric App ID (`--app-id`, `FULLSEND_GITHUB_APP_ID`, or `githubApp.appId`, default `6129911`). `--app-installation-id` / `FULLSEND_GITHUB_APP_INSTALLATION_ID` is optional and auto-discovered via App JWT when omitted.
+  - **`BrettHamlin-agents` token (`agentToken`):** non-admin machine-user token (Write access) supplied via mode-`0600` `--agent-token-file <path>` / `FULLSEND_CANARY_AGENT_TOKEN_FILE` or `FULLSEND_CANARY_AGENT_TOKEN`.
+  - **Admin token (`adminToken`):** owner/admin token (Brett) supplied via mode-`0600` `--admin-token-file <path>` / `FULLSEND_CANARY_ADMIN_TOKEN_FILE` or `FULLSEND_CANARY_ADMIN_TOKEN`.
+  - If invoked without explicit opt-in (`--variant step-0` / `step_0`, or `--run`), it runs no step and makes zero external calls; if explicitly invoked with any required input missing, it makes zero external calls, runs no step, exits `1`, and does not emit a council hard stop.
+- **C7 first observation & the 6 verified steps:**
+  - **First observation (per C7):** before running Steps 1–6, reads `GET /repos/{owner}/{repo}/rulesets/{id}` with the `fullsend-gate` App installation token and explicitly records in `c7Observation.bypassActorsPresent` whether GitHub's App-token response includes `bypass_actors` (absence is recorded and does not fail by itself).
+  - **Step 1:** exercises the driver's full `GateMergeRunner` locked branch (`fetchBase`, local `HEAD === head_sha` check, `recordDispatch` / `onBeforeGateInvoke` before the merge `PUT`, `scripts/gate check --locked --json`, App-token `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with `sha = head_sha`, and post-merge `MERGED` verification — never a bare `PUT`) on PRs whose pre-merge `mergeStateStatus` reads `BLOCKED`, including a PR that touches `.github/workflows/canary-step0.yml`.
+  - **Step 2:** runs `gh pr merge` as `BrettHamlin-agents` and verifies that GitHub refuses the merge (non-zero exit).
+  - **Step 3:** runs `git push` targeting the default branch (`main`) as `BrettHamlin-agents` and verifies that GitHub refuses the push (non-zero exit).
+  - **Step 4:** merges a PR with the admin (Brett) credential (`PUT /repos/{owner}/{repo}/pulls/{n}/merge`) and verifies that the admin merge succeeds.
+  - **Step 5 (per C7):** runs the real L3 lock check (`runStartLockCheck`) with the agent token and App token, verifying that it passes on the baseline L1 ruleset, then temporarily adds a bypass actor covering the agent user (`RepositoryRole` `2`, `always`) with the admin token, verifies that L3 refuses, and restores the baseline ruleset.
+  - **Step 6:** runs `GhPrClient.getChecksPolicy` with the App token plus one `ci_wait` readiness pass (`getCheckRuns` + `isPrMergeStateReady`) as `BrettHamlin-agents` on a `BLOCKED` PR and verifies that it reaches ready (`requiredPolicyResolved === true`, `requiredWorkflowCount === 0`, required checks green).
+- **Structured report & council hard-stop rule:**
+  - Every non-refused run attempts all 6 steps independently (recording thrown errors as `"failed"` without aborting subsequent steps) and emits a structured JSON report containing `c7Observation`, `steps.step1`–`step6`, `hardStop`, `hardStopSteps`, and `hardStopMessage`.
+  - **Hard-stop rule (Steps 1, 5, 6):** if **Step 1, Step 5, or Step 6** fails, the suite sets `hardStop: true` with `hardStopSteps` listing the failed steps among `[1, 5, 6]`, exits non-zero (`2`), and prints a clear hard-stop message stating that **the build must stop and the design goes back to the council**. Failures only in Steps 2, 3, or 4 exit `1` without emitting a council hard-stop message; all 6 steps passing exits `0`.
+
 ## Builder Rules During a Driven Run
 
 If you are acting as the **builder** inside a driver-managed run:

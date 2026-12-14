@@ -2,6 +2,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { isStep0VariantName, runCanaryStep0Cli } from "./canary_step0.ts";
 import { startFakeT3Server } from "./fake_t3.ts";
 import { resolveKeytoolPath } from "./grader.ts";
 import { replayJournal, resolveRunPaths } from "./journal.ts";
@@ -771,11 +772,16 @@ export async function runAllCanaryVariants(
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  const asJson = args.includes("--json");
   const variantArgIdx = args.indexOf("--variant");
+  const requestedVariant = variantArgIdx !== -1 ? args[variantArgIdx + 1] : undefined;
+  if (isStep0VariantName(requestedVariant)) {
+    const code = await runCanaryStep0Cli(args, { explicitOptInByCaller: true });
+    process.exit(code);
+  }
+  const asJson = args.includes("--json");
   const variants: CanaryVariant[] =
-    variantArgIdx !== -1 && args[variantArgIdx + 1]
-      ? [args[variantArgIdx + 1] as CanaryVariant]
+    variantArgIdx !== -1 && requestedVariant
+      ? [requestedVariant as CanaryVariant]
       : ["standard", "moving_base"];
   try {
     const report = await runAllCanaryVariants(variants);

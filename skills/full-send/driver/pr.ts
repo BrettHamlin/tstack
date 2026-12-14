@@ -536,6 +536,54 @@ export function isPrMergeStateReady(
   return snap.state === "green";
 }
 
+export interface SingleCiWaitPassResult {
+  readonly ready: boolean;
+  readonly policy: RepoChecksPolicy;
+  readonly snapshot: PrChecksSnapshot;
+}
+
+/**
+ * Executes a single `ci_wait` readiness pass (`getChecksPolicy` + `getCheckRuns` + `isPrMergeStateReady`).
+ * Used by Canary Step 0 (Step 6) to verify that App-token policy resolution plus an agent-token
+ * check-run pass reach ready on a `BLOCKED` locked-repository pull request.
+ */
+export async function runSingleCiWaitPass(opts: {
+  readonly prClient: PrClient;
+  readonly repo: string;
+  readonly prNumber: number;
+  readonly baseBranch: string;
+  readonly headSha: string;
+  readonly lockedRepo: boolean;
+}): Promise<SingleCiWaitPassResult> {
+  if (!opts.prClient.getChecksPolicy) {
+    throw new Error("runSingleCiWaitPass requires prClient.getChecksPolicy.");
+  }
+  const policy = await opts.prClient.getChecksPolicy({
+    repo: opts.repo,
+    baseBranch: opts.baseBranch,
+    headSha: opts.headSha,
+  });
+  const snapshot = await opts.prClient.getCheckRuns({
+    repo: opts.repo,
+    number: opts.prNumber,
+    headSha: opts.headSha,
+    requiredChecks: policy.requiredChecks,
+  });
+  const requiredWorkflowCount = policy.requiredWorkflowCount ?? 0;
+  const prReadinessConfirmed = isPrMergeStateReady(snapshot, {
+    locked: opts.lockedRepo,
+    requiredPolicyResolved: policy.requiredPolicyResolved === true,
+    requiredWorkflowCount,
+  });
+  const policyBlocksNonEmptyGreen =
+    (policy.requiredPolicyResolved !== true || requiredWorkflowCount > 0) && !prReadinessConfirmed;
+  const ready =
+    snapshot.state === "green" &&
+    !policyBlocksNonEmptyGreen &&
+    prReadinessConfirmed;
+  return { ready, policy, snapshot };
+}
+
 export interface PrClient {
   findExistingPr(query: {
     readonly repo: string;
