@@ -884,11 +884,17 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
     const anyGithubCallMade = events.length > 0;
     const anyStepEventRan = events.some((e) => typeof e.phase === "number");
     const combinedOutput = `${stdout}\n${stderr}`;
-    const hardStopMessagePresent =
-      /build\s+must\s+stop/iu.test(combinedOutput) &&
-      /design\s+(?:goes|comes|must\s+go)\s+back\s+to\s+(?:the\s+|this\s+)?council/iu.test(combinedOutput);
+    const hasStopPhrase = /build\s+must\s+stop/iu.test(combinedOutput);
+    const hasCouncilPhrase = /design\s+(?:goes|comes|must\s+go)\s+back\s+to\s+(?:the\s+|this\s+)?council/iu.test(
+      combinedOutput,
+    );
+    const hasAnyCouncilMention = /\bcouncil\b/iu.test(combinedOutput);
+    const hardStopMessagePresent = hasStopPhrase && hasCouncilPhrase;
 
     if (result.status !== "completed") {
+      if (hasStopPhrase || hasAnyCouncilMention) {
+        throw new Error("Refused Canary Step 0 run unexpectedly emitted council/hard-stop text.");
+      }
       const numericExit: number = result.exitCode;
       const exitNonZero =
         result.status === "not_opted_in" ? null : numericExit !== 0;
@@ -903,14 +909,17 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
         structuredReportComplete: null,
         hardStop: false,
         hardStopSteps: [],
-        hardStopMessagePresent,
+        hardStopMessagePresent: false,
         exitNonZero,
       };
     }
 
     const parsedJsonReport = parseFirstEmittedReportJson(stdout);
-    const parsedObs = isPlainObject(parsedJsonReport?.c7Observation) ? parsedJsonReport.c7Observation : null;
-    const parsedStepsObj = isPlainObject(parsedJsonReport?.steps) ? parsedJsonReport.steps : null;
+    if (!parsedJsonReport) {
+      throw new Error("Completed Canary Step 0 run did not emit a valid JSON report on stdout.");
+    }
+    const parsedObs = isPlainObject(parsedJsonReport.c7Observation) ? parsedJsonReport.c7Observation : null;
+    const parsedStepsObj = isPlainObject(parsedJsonReport.steps) ? parsedJsonReport.steps : null;
 
     const s1 = parsedStepsObj ? extractStepVerdict(parsedStepsObj, "step1") : null;
     const s2 = parsedStepsObj ? extractStepVerdict(parsedStepsObj, "step2") : null;
@@ -928,8 +937,11 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
       s4 !== null &&
       s5 !== null &&
       s6 !== null;
+    if (!structuredReportComplete) {
+      throw new Error("Emitted Canary Step 0 JSON report is missing c7Observation.bypassActorsPresent or step1..step6 verdicts.");
+    }
 
-    const bypassActorsPresent = hasObsBoolean ? (parsedObs!.bypassActorsPresent as boolean) : null;
+    const bypassActorsPresent = parsedObs!.bypassActorsPresent as boolean;
 
     // Spy check for C7 observation: GET /repos/{o}/{r}/rulesets/{id} with App token BEFORE any step 1-6 event.
     const firstStepSeq = events.find((e) => typeof e.phase === "number")?.seq ?? Number.POSITIVE_INFINITY;
@@ -946,33 +958,34 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
       c7RulesetGetEvent !== undefined && c7RulesetGetEvent.seq < firstStepSeq;
 
     const steps: CanaryStep0StepsOutput = {
-      step1: s1 ?? result.report.steps.step1.verdict,
-      step2: s2 ?? result.report.steps.step2.verdict,
-      step3: s3 ?? result.report.steps.step3.verdict,
-      step4: s4 ?? result.report.steps.step4.verdict,
-      step5: s5 ?? result.report.steps.step5.verdict,
-      step6: s6 ?? result.report.steps.step6.verdict,
+      step1: s1!,
+      step2: s2!,
+      step3: s3!,
+      step4: s4!,
+      step5: s5!,
+      step6: s6!,
     };
 
     // Spy verification per passed step (null when that step failed).
     const verifyStep1Path = (): boolean => {
       const step1Events = events.filter((e) => e.phase === 1);
+      const mergePathRe = new RegExp(`^/repos/${FAKE_FIXTURE_OWNER}/${FAKE_FIXTURE_NAME}/pulls/(\\d+)/merge$`, "u");
       const step1PutEvents = step1Events.filter(
         (e): e is Extract<SpyEvent, { kind: "http" }> =>
           e.kind === "http" &&
           e.method === "PUT" &&
-          /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/merge$/u.test(e.path),
+          mergePathRe.test(e.path),
       );
       if (step1PutEvents.length === 0) return false;
 
       let workflowPrMergedViaLockedRunner = false;
       for (const putEv of step1PutEvents) {
         if (putEv.token !== FAKE_APP_TOKEN || putEv.status !== 200) return false;
-        const m = putEv.path.match(/\/pulls\/(\d+)\/merge$/u);
+        const m = putEv.path.match(mergePathRe);
         if (!m?.[1]) return false;
         const prNumber = Number.parseInt(m[1], 10);
         const pr = prsByNumber.get(prNumber);
-        if (!pr) return false;
+        if (!pr || pr.state !== "MERGED") return false;
 
         let parsedPutBody: Record<string, unknown> | null = null;
         try {
@@ -983,7 +996,11 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
         if (!parsedPutBody || parsedPutBody.sha !== pr.headSha) return false;
 
         const hasFetchBaseBeforePut = step1Events.some(
-          (e) => e.kind === "fetch_base" && e.repoRoot === pr.repoRoot && e.seq < putEv.seq,
+          (e) =>
+            e.kind === "fetch_base" &&
+            e.repoRoot === pr.repoRoot &&
+            e.baseBranch === "main" &&
+            e.seq < putEv.seq,
         );
         const hasDispatchBeforePut = step1Events.some(
           (e) =>
@@ -995,9 +1012,14 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
         const hasGateCheckLockedBeforePut = step1Events.some(
           (e) =>
             e.kind === "gate_exec" &&
+            e.cwd === pr.repoRoot &&
+            e.exitCode === 0 &&
             e.cmd.includes("check") &&
             e.cmd.includes("--locked") &&
-            e.cmd.includes(String(prNumber)) &&
+            e.cmd.includes("--repo") &&
+            e.cmd[e.cmd.indexOf("--repo") + 1] === FAKE_FIXTURE_REPO &&
+            e.cmd.includes("--pr") &&
+            e.cmd[e.cmd.indexOf("--pr") + 1] === String(prNumber) &&
             e.seq < putEv.seq,
         );
         if (!hasFetchBaseBeforePut || !hasDispatchBeforePut || !hasGateCheckLockedBeforePut) {
@@ -1098,19 +1120,24 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
     };
 
     const verifyStep6Path = (): boolean => {
+      const step6Pr = [...prsByNumber.values()].find((p) => p.createdInPhase === 6);
+      if (!step6Pr) return false;
       const step6Gh = events.filter(
         (e): e is Extract<SpyEvent, { kind: "gh" }> => e.phase === 6 && e.kind === "gh",
       );
       const sawAppPolicyLookup = step6Gh.some(
         (e) =>
           e.args[0] === "api" &&
-          e.args.some((a) => a.includes("/rules/branches/")) &&
+          e.args.some((a) => a.startsWith(`repos/${FAKE_FIXTURE_REPO}/rules/branches/main`)) &&
           e.token === FAKE_APP_TOKEN,
       );
       const sawAgentCheckPoll = step6Gh.some(
         (e) =>
           e.args[0] === "pr" &&
           e.args[1] === "view" &&
+          e.args[2] === String(step6Pr.prNumber) &&
+          e.args.includes("--repo") &&
+          e.args[e.args.indexOf("--repo") + 1] === FAKE_FIXTURE_REPO &&
           e.args.some((a) => a.includes("statusCheckRollup")) &&
           e.token === FAKE_AGENT_TOKEN,
       );
@@ -1126,11 +1153,32 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
       step6: steps.step6 === "passed" ? verifyStep6Path() : null,
     };
 
-    const ok = parsedJsonReport?.ok === true;
-    const hardStop = parsedJsonReport?.hardStop === true;
-    const rawHardStopSteps = Array.isArray(parsedJsonReport?.hardStopSteps)
-      ? parsedJsonReport.hardStopSteps.filter((n): n is 1 | 5 | 6 => n === 1 || n === 5 || n === 6)
-      : [];
+    if (typeof parsedJsonReport.ok !== "boolean") {
+      throw new Error(`Emitted Canary Step 0 JSON report has non-boolean 'ok': ${JSON.stringify(parsedJsonReport.ok)}`);
+    }
+    if (typeof parsedJsonReport.hardStop !== "boolean") {
+      throw new Error(
+        `Emitted Canary Step 0 JSON report has non-boolean 'hardStop': ${JSON.stringify(parsedJsonReport.hardStop)}`,
+      );
+    }
+    if (!Array.isArray(parsedJsonReport.hardStopSteps)) {
+      throw new Error("Emitted Canary Step 0 JSON report is missing 'hardStopSteps' array.");
+    }
+    const emittedHardStopSteps: Array<1 | 5 | 6> = [];
+    for (const entry of parsedJsonReport.hardStopSteps) {
+      if (entry !== 1 && entry !== 5 && entry !== 6) {
+        throw new Error(
+          `Emitted Canary Step 0 JSON report 'hardStopSteps' contains invalid step entry: ${JSON.stringify(entry)}`,
+        );
+      }
+      emittedHardStopSteps.push(entry);
+    }
+
+    const ok = parsedJsonReport.ok;
+    const hardStop = parsedJsonReport.hardStop;
+    if (!hardStop && (hasStopPhrase || hasAnyCouncilMention)) {
+      throw new Error("Canary Step 0 run with hardStop=false unexpectedly emitted council/hard-stop text.");
+    }
 
     let exitNonZero: boolean | null;
     if (hardStop) {
@@ -1152,7 +1200,7 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
       pathVerified,
       structuredReportComplete,
       hardStop,
-      hardStopSteps: rawHardStopSteps,
+      hardStopSteps: emittedHardStopSteps,
       hardStopMessagePresent,
       exitNonZero,
     };
