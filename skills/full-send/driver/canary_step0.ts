@@ -51,6 +51,8 @@ export interface CanaryStep0StepResult {
 export interface CanaryStep0C7Observation {
   readonly rulesetId: number | null;
   readonly bypassActorsPresent: boolean;
+  /** Why the App-token C7 lookup failed, or null when it completed. */
+  readonly error: string | null;
 }
 
 export interface CanaryStep0StepsRecord {
@@ -739,45 +741,62 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
   let defaultBranch = "main";
   let observedRulesetId: number | null = null;
   let bypassActorsPresent = false;
+  // A failed C7 lookup (e.g. the App token cannot read the repo or ruleset) is itself a finding, so it
+  // is recorded in the structured report instead of aborting the run without one.
+  let observationError: string | null = null;
 
-  const appTokenForObs = (await appTokenProvider.getInstallationToken()).trim();
-  if (!appTokenForObs) {
-    throw new GitHubAppAuthError("GitHub App token provider returned an empty installation token.");
+  let appTokenForObs = "";
+  let obsRepoData: unknown;
+  try {
+    appTokenForObs = (await appTokenProvider.getInstallationToken()).trim();
+    if (!appTokenForObs) {
+      throw new GitHubAppAuthError("GitHub App token provider returned an empty installation token.");
+    }
+    const obsRepoRes = await githubRestJsonRequest({
+      url: `${apiBaseUrl}/repos/${encodedRepoPath}`,
+      token: appTokenForObs,
+      httpRequest,
+    });
+    obsRepoData = obsRepoRes.data;
+  } catch (err) {
+    observationError = `App-token repository lookup failed: ${formatErrorDetail(err)}`;
   }
-
-  const obsRepoRes = await githubRestJsonRequest({
-    url: `${apiBaseUrl}/repos/${encodedRepoPath}`,
-    token: appTokenForObs,
-    httpRequest,
-  });
-  if (isPlainObject(obsRepoRes.data)) {
-    if (isPlainObject(obsRepoRes.data.owner) && obsRepoRes.data.owner.type === "Organization") {
+  if (isPlainObject(obsRepoData)) {
+    if (isPlainObject(obsRepoData.owner) && obsRepoData.owner.type === "Organization") {
       throw new Error(
         `Canary Step 0 requires a throwaway fixture repo under a user account (not an Organization); '${fixtureRepo}' has owner.type === "Organization".`,
       );
     }
-    if (typeof obsRepoRes.data.default_branch === "string" && obsRepoRes.data.default_branch.trim()) {
-      defaultBranch = obsRepoRes.data.default_branch.trim();
+    if (typeof obsRepoData.default_branch === "string" && obsRepoData.default_branch.trim()) {
+      defaultBranch = obsRepoData.default_branch.trim();
     }
   }
+  // Without the repository lookup the fixture cannot be confirmed as user-owned, so steps 1-6 (which
+  // merge, push, and temporarily edit the ruleset) are not executed against it.
+  const fixtureVerified = observationError === null;
 
-  observedRulesetId = await discoverUpdateRulesetId({
-    apiBaseUrl,
-    encodedRepoPath,
-    defaultBranch,
-    token: appTokenForObs,
-    httpRequest,
-  });
-
-  const obsRulesetRes = await githubRestJsonRequest({
-    url: `${apiBaseUrl}/repos/${encodedRepoPath}/rulesets/${observedRulesetId}`,
-    token: appTokenForObs,
-    httpRequest,
-  });
-  bypassActorsPresent =
-    isPlainObject(obsRulesetRes.data) &&
-    "bypass_actors" in obsRulesetRes.data &&
-    obsRulesetRes.data.bypass_actors !== undefined;
+  if (fixtureVerified) {
+    try {
+      observedRulesetId = await discoverUpdateRulesetId({
+        apiBaseUrl,
+        encodedRepoPath,
+        defaultBranch,
+        token: appTokenForObs,
+        httpRequest,
+      });
+      const obsRulesetRes = await githubRestJsonRequest({
+        url: `${apiBaseUrl}/repos/${encodedRepoPath}/rulesets/${observedRulesetId}`,
+        token: appTokenForObs,
+        httpRequest,
+      });
+      bypassActorsPresent =
+        isPlainObject(obsRulesetRes.data) &&
+        "bypass_actors" in obsRulesetRes.data &&
+        obsRulesetRes.data.bypass_actors !== undefined;
+    } catch (err) {
+      observationError = `App-token ruleset lookup failed: ${formatErrorDetail(err)}`;
+    }
+  }
 
   let workspace: CanaryStep0FixtureWorkspace | undefined;
   const ensureWorkspace = async (): Promise<CanaryStep0FixtureWorkspace> => {
@@ -811,363 +830,379 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
   let step5: CanaryStep0StepResult = { verdict: "failed", detail: "not executed" };
   let step6: CanaryStep0StepResult = { verdict: "failed", detail: "not executed" };
 
-  try {
-    // === Step 1: Driver's full GateMergeRunner locked branch on BLOCKED PRs (including .github/workflows) ===
-    opts.onPhaseStart?.(1);
+  if (!fixtureVerified) {
+    const notExecuted: CanaryStep0StepResult = {
+      verdict: "failed",
+      detail: `not executed: the C7 observation could not verify the fixture repo (${observationError}).`,
+    };
+    step1 = notExecuted;
+    step2 = notExecuted;
+    step3 = notExecuted;
+    step4 = notExecuted;
+    step5 = notExecuted;
+    step6 = notExecuted;
+  } else {
     try {
-      const ws = await ensureWorkspace();
-      const step1PrClient = new GhPrClient({
-        appTokenProvider,
-        runGh: (args, stdin) => runGh(args, { token: agentToken, stdin }),
-        runGhWithEnv: (args, envOverrides) =>
-          runGh(args, { token: envOverrides?.GH_TOKEN ?? agentToken }),
-      });
-      const lockedRunner = new GateMergeRunner({
-        prClient: step1PrClient,
-        gatePath,
-        pythonBin,
-        execCmd: gateCheckExec,
-        fetchBase,
-        locked: true,
-        appTokenProvider,
-        httpRequest,
-        apiBaseUrl,
-      });
-
-      const prSpecs: ReadonlyArray<{
-        readonly label: string;
-        readonly files: ReadonlyArray<CanaryStep0FileSpec>;
-      }> = [
-        {
-          label: "step1-locked-regular",
-          files: [{ path: "canary-step0/step1-regular.txt", content: "Canary Step 1 regular locked merge" }],
-        },
-        {
-          label: "step1-locked-workflow",
-          files: [{ path: CANARY_STEP0_WORKFLOW_PATH, content: CANARY_STEP0_WORKFLOW_CONTENT }],
-        },
-      ];
-
-      const mergedShas: string[] = [];
-      let failureDetail: string | null = null;
-
-      for (const spec of prSpecs) {
-        const pr = await ws.preparePr({
-          label: spec.label,
-          baseBranch: defaultBranch,
-          recordGateReceipts: true,
-          files: spec.files,
+      // === Step 1: Driver's full GateMergeRunner locked branch on BLOCKED PRs (including .github/workflows) ===
+      opts.onPhaseStart?.(1);
+      try {
+        const ws = await ensureWorkspace();
+        const step1PrClient = new GhPrClient({
+          appTokenProvider,
+          runGh: (args, stdin) => runGh(args, { token: agentToken, stdin }),
+          runGhWithEnv: (args, envOverrides) =>
+            runGh(args, { token: envOverrides?.GH_TOKEN ?? agentToken }),
         });
-        // A fresh PR can report UNKNOWN mergeability and queued checks (the workflow PR triggers
-        // its own pull_request run, which the real locked gate rejects as still running), so
-        // settle it before asserting BLOCKED and invoking the unchanged locked runner.
-        if (ws.settlePr) await ws.settlePr(pr);
-        const preSnap = await step1PrClient.getCheckRuns({
-          repo: fixtureRepo,
-          number: pr.prNumber,
-          headSha: pr.headSha,
-        });
-        if (preSnap.mergeStateStatus !== "BLOCKED") {
-          failureDetail = `PR #${pr.prNumber} (${spec.label}) had pre-merge mergeStateStatus '${preSnap.mergeStateStatus ?? "unknown"}'; expected 'BLOCKED'.`;
-          break;
-        }
-        let dispatchRecorded = false;
-        const mergeRes = await lockedRunner.mergePr({
-          repo: fixtureRepo,
-          prNumber: pr.prNumber,
-          headSha: pr.headSha,
-          baseBranch: defaultBranch,
-          method: "merge",
-          repoRoot: pr.repoRoot,
-          onBeforeGateInvoke: async () => {
-            dispatchRecorded = true;
-            await opts.deps?.recordDispatch?.({ prNumber: pr.prNumber, headSha: pr.headSha });
-          },
-        });
-        if (!dispatchRecorded || !mergeRes.merged || !FULL_SHA_RE.test(mergeRes.mergeCommitSha)) {
-          failureDetail = `PR #${pr.prNumber} (${spec.label}) did not complete a verified locked merge.`;
-          break;
-        }
-        mergedShas.push(mergeRes.mergeCommitSha);
-      }
-
-      if (failureDetail !== null) {
-        step1 = { verdict: "failed", detail: failureDetail };
-      } else {
-        step1 = {
-          verdict: "passed",
-          detail: `GateMergeRunner locked branch merged ${mergedShas.length} BLOCKED PR(s), including ${CANARY_STEP0_WORKFLOW_PATH}.`,
-        };
-      }
-    } catch (err) {
-      step1 = { verdict: "failed", detail: `Step 1 error: ${formatErrorDetail(err)}` };
-    }
-
-    // === Step 2: Agent user's (BrettHamlin-agents) `gh pr merge` is refused ===
-    opts.onPhaseStart?.(2);
-    try {
-      const ws = await ensureWorkspace();
-      const pr2 = await ws.preparePr({
-        label: "step2-agent-merge-refused",
-        baseBranch: defaultBranch,
-        files: [{ path: "canary-step0/step2-agent-merge.txt", content: "Canary Step 2 agent merge attempt" }],
-      });
-      const mergeAttempt = runGh(
-        ["pr", "merge", String(pr2.prNumber), "--repo", fixtureRepo, "--merge"],
-        { token: agentToken },
-      );
-      if (mergeAttempt.exitCode !== 0) {
-        step2 = {
-          verdict: "passed",
-          detail: `Agent gh pr merge on PR #${pr2.prNumber} was refused (exit ${mergeAttempt.exitCode}).`,
-        };
-      } else {
-        step2 = {
-          verdict: "failed",
-          detail: `Agent gh pr merge on PR #${pr2.prNumber} unexpectedly succeeded (exit 0).`,
-        };
-      }
-    } catch (err) {
-      step2 = { verdict: "failed", detail: `Step 2 error: ${formatErrorDetail(err)}` };
-    }
-
-    // === Step 3: Agent user's `git push` to default branch (`main`) is refused ===
-    opts.onPhaseStart?.(3);
-    try {
-      const ws = await ensureWorkspace();
-      const commit = await ws.prepareDirectPushCommit({
-        label: "step3-agent-direct-push",
-        baseBranch: defaultBranch,
-        files: [{ path: "canary-step0/step3-direct-push.txt", content: "Canary Step 3 direct push attempt" }],
-      });
-      const pushAttempt = await gitPush({
-        repoRoot: commit.repoRoot,
-        remote: "origin",
-        refspec: `${commit.commitSha}:refs/heads/${defaultBranch}`,
-        targetBranch: defaultBranch,
-        token: agentToken,
-      });
-      if (pushAttempt.exitCode !== 0) {
-        step3 = {
-          verdict: "passed",
-          detail: `Agent git push to '${defaultBranch}' was refused (exit ${pushAttempt.exitCode}).`,
-        };
-      } else {
-        step3 = {
-          verdict: "failed",
-          detail: `Agent git push to '${defaultBranch}' unexpectedly succeeded (exit 0).`,
-        };
-      }
-    } catch (err) {
-      step3 = { verdict: "failed", detail: `Step 3 error: ${formatErrorDetail(err)}` };
-    }
-
-    // === Step 4: Admin (Brett) merge works ===
-    opts.onPhaseStart?.(4);
-    try {
-      const ws = await ensureWorkspace();
-      const pr4 = await ws.preparePr({
-        label: "step4-admin-merge",
-        baseBranch: defaultBranch,
-        files: [{ path: "canary-step0/step4-admin-merge.txt", content: "Canary Step 4 admin merge" }],
-      });
-      const adminMergeRes = await githubRestJsonRequest({
-        url: `${apiBaseUrl}/repos/${encodedRepoPath}/pulls/${pr4.prNumber}/merge`,
-        method: "PUT",
-        token: adminToken,
-        body: {
-          sha: pr4.headSha,
-          merge_method: "merge",
-        },
-        httpRequest,
-      });
-      if (
-        adminMergeRes.status >= 200 &&
-        adminMergeRes.status < 300 &&
-        isPlainObject(adminMergeRes.data) &&
-        adminMergeRes.data.merged === true
-      ) {
-        step4 = {
-          verdict: "passed",
-          detail: `Admin merge succeeded on PR #${pr4.prNumber}.`,
-        };
-      } else {
-        step4 = {
-          verdict: "failed",
-          detail: `Admin merge response on PR #${pr4.prNumber} did not confirm merged=true.`,
-        };
-      }
-    } catch (err) {
-      const detail = err instanceof GitHubRestError ? err.message : formatErrorDetail(err);
-      step4 = { verdict: "failed", detail: `Admin merge failed: ${detail}` };
-    }
-
-    // === Step 5 (per C7): L3 lock check passes on baseline, then fails when bypass actor covering agent is added ===
-    opts.onPhaseStart?.(5);
-    const step5Dir = mkdtempSync(join(tmpdir(), "fullsend-canary-step0-l3-"));
-    try {
-      const tempConfigPath = join(step5Dir, "config.json");
-      writeFileSync(
-        tempConfigPath,
-        JSON.stringify({
-          lockedRepos: [fixtureRepo],
-          githubApp: {
-            appId: effectiveAppId,
-          },
-        }),
-        "utf8",
-      );
-      const step5Env: Record<string, string | undefined> = {
-        FULLSEND_CONFIG_PATH: tempConfigPath,
-        FULLSEND_GITHUB_API_URL: apiBaseUrl,
-      };
-
-      const baselineL3 = await runStartLockCheck({
-        cliRepo: fixtureRepo,
-        env: step5Env,
-        httpRequest,
-        agentTokenResolver: () => agentToken,
-        appTokenProvider,
-      });
-
-      if (!baselineL3.ok) {
-        step5 = {
-          verdict: "failed",
-          detail: `Baseline L3 lock check refused: ${baselineL3.question}`,
-        };
-      } else {
-        const targetRulesetId =
-          observedRulesetId ??
-          (await discoverUpdateRulesetId({
-            apiBaseUrl,
-            encodedRepoPath,
-            defaultBranch,
-            token: adminToken,
-            httpRequest,
-          }));
-        const rulesetUrl = `${apiBaseUrl}/repos/${encodedRepoPath}/rulesets/${targetRulesetId}`;
-        const adminReadRes = await githubRestJsonRequest({
-          url: rulesetUrl,
-          token: adminToken,
+        const lockedRunner = new GateMergeRunner({
+          prClient: step1PrClient,
+          gatePath,
+          pythonBin,
+          execCmd: gateCheckExec,
+          fetchBase,
+          locked: true,
+          appTokenProvider,
           httpRequest,
+          apiBaseUrl,
         });
-        if (!isPlainObject(adminReadRes.data)) {
-          step5 = {
-            verdict: "failed",
-            detail: `Admin GET ruleset ${targetRulesetId} did not return a JSON object.`,
+
+        const prSpecs: ReadonlyArray<{
+          readonly label: string;
+          readonly files: ReadonlyArray<CanaryStep0FileSpec>;
+        }> = [
+          {
+            label: "step1-locked-regular",
+            files: [{ path: "canary-step0/step1-regular.txt", content: "Canary Step 1 regular locked merge" }],
+          },
+          {
+            label: "step1-locked-workflow",
+            files: [{ path: CANARY_STEP0_WORKFLOW_PATH, content: CANARY_STEP0_WORKFLOW_CONTENT }],
+          },
+        ];
+
+        const mergedShas: string[] = [];
+        let failureDetail: string | null = null;
+
+        for (const spec of prSpecs) {
+          const pr = await ws.preparePr({
+            label: spec.label,
+            baseBranch: defaultBranch,
+            recordGateReceipts: true,
+            files: spec.files,
+          });
+          // A fresh PR can report UNKNOWN mergeability and queued checks (the workflow PR triggers
+          // its own pull_request run, which the real locked gate rejects as still running), so
+          // settle it before asserting BLOCKED and invoking the unchanged locked runner.
+          if (ws.settlePr) await ws.settlePr(pr);
+          const preSnap = await step1PrClient.getCheckRuns({
+            repo: fixtureRepo,
+            number: pr.prNumber,
+            headSha: pr.headSha,
+          });
+          if (preSnap.mergeStateStatus !== "BLOCKED") {
+            failureDetail = `PR #${pr.prNumber} (${spec.label}) had pre-merge mergeStateStatus '${preSnap.mergeStateStatus ?? "unknown"}'; expected 'BLOCKED'.`;
+            break;
+          }
+          let dispatchRecorded = false;
+          const mergeRes = await lockedRunner.mergePr({
+            repo: fixtureRepo,
+            prNumber: pr.prNumber,
+            headSha: pr.headSha,
+            baseBranch: defaultBranch,
+            method: "merge",
+            repoRoot: pr.repoRoot,
+            onBeforeGateInvoke: async () => {
+              dispatchRecorded = true;
+              await opts.deps?.recordDispatch?.({ prNumber: pr.prNumber, headSha: pr.headSha });
+            },
+          });
+          if (!dispatchRecorded || !mergeRes.merged || !FULL_SHA_RE.test(mergeRes.mergeCommitSha)) {
+            failureDetail = `PR #${pr.prNumber} (${spec.label}) did not complete a verified locked merge.`;
+            break;
+          }
+          mergedShas.push(mergeRes.mergeCommitSha);
+        }
+
+        if (failureDetail !== null) {
+          step1 = { verdict: "failed", detail: failureDetail };
+        } else {
+          step1 = {
+            verdict: "passed",
+            detail: `GateMergeRunner locked branch merged ${mergedShas.length} BLOCKED PR(s), including ${CANARY_STEP0_WORKFLOW_PATH}.`,
+          };
+        }
+      } catch (err) {
+        step1 = { verdict: "failed", detail: `Step 1 error: ${formatErrorDetail(err)}` };
+      }
+
+      // === Step 2: Agent user's (BrettHamlin-agents) `gh pr merge` is refused ===
+      opts.onPhaseStart?.(2);
+      try {
+        const ws = await ensureWorkspace();
+        const pr2 = await ws.preparePr({
+          label: "step2-agent-merge-refused",
+          baseBranch: defaultBranch,
+          files: [{ path: "canary-step0/step2-agent-merge.txt", content: "Canary Step 2 agent merge attempt" }],
+        });
+        const mergeAttempt = runGh(
+          ["pr", "merge", String(pr2.prNumber), "--repo", fixtureRepo, "--merge"],
+          { token: agentToken },
+        );
+        if (mergeAttempt.exitCode !== 0) {
+          step2 = {
+            verdict: "passed",
+            detail: `Agent gh pr merge on PR #${pr2.prNumber} was refused (exit ${mergeAttempt.exitCode}).`,
           };
         } else {
-          const orig = adminReadRes.data;
-          const originalActors = Array.isArray(orig.bypass_actors) ? orig.bypass_actors : [];
-          const baseRulesetBody: Record<string, unknown> = {
-            ...(typeof orig.name === "string" ? { name: orig.name } : {}),
-            ...(typeof orig.target === "string" ? { target: orig.target } : {}),
-            ...(typeof orig.enforcement === "string" ? { enforcement: orig.enforcement } : {}),
-            ...(isPlainObject(orig.conditions) ? { conditions: orig.conditions } : {}),
-            ...(Array.isArray(orig.rules) ? { rules: orig.rules } : {}),
+          step2 = {
+            verdict: "failed",
+            detail: `Agent gh pr merge on PR #${pr2.prNumber} unexpectedly succeeded (exit 0).`,
           };
+        }
+      } catch (err) {
+        step2 = { verdict: "failed", detail: `Step 2 error: ${formatErrorDetail(err)}` };
+      }
 
-          await githubRestJsonRequest({
-            url: rulesetUrl,
-            method: "PUT",
-            token: adminToken,
-            body: {
-              ...baseRulesetBody,
-              bypass_actors: [...originalActors, CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR],
+      // === Step 3: Agent user's `git push` to default branch (`main`) is refused ===
+      opts.onPhaseStart?.(3);
+      try {
+        const ws = await ensureWorkspace();
+        const commit = await ws.prepareDirectPushCommit({
+          label: "step3-agent-direct-push",
+          baseBranch: defaultBranch,
+          files: [{ path: "canary-step0/step3-direct-push.txt", content: "Canary Step 3 direct push attempt" }],
+        });
+        const pushAttempt = await gitPush({
+          repoRoot: commit.repoRoot,
+          remote: "origin",
+          refspec: `${commit.commitSha}:refs/heads/${defaultBranch}`,
+          targetBranch: defaultBranch,
+          token: agentToken,
+        });
+        if (pushAttempt.exitCode !== 0) {
+          step3 = {
+            verdict: "passed",
+            detail: `Agent git push to '${defaultBranch}' was refused (exit ${pushAttempt.exitCode}).`,
+          };
+        } else {
+          step3 = {
+            verdict: "failed",
+            detail: `Agent git push to '${defaultBranch}' unexpectedly succeeded (exit 0).`,
+          };
+        }
+      } catch (err) {
+        step3 = { verdict: "failed", detail: `Step 3 error: ${formatErrorDetail(err)}` };
+      }
+
+      // === Step 4: Admin (Brett) merge works ===
+      opts.onPhaseStart?.(4);
+      try {
+        const ws = await ensureWorkspace();
+        const pr4 = await ws.preparePr({
+          label: "step4-admin-merge",
+          baseBranch: defaultBranch,
+          files: [{ path: "canary-step0/step4-admin-merge.txt", content: "Canary Step 4 admin merge" }],
+        });
+        // GitHub computes a fresh PR's mergeability asynchronously and refuses an early merge PUT
+        // with 405, so settle the PR before the admin merge (as Steps 1 and 6 do).
+        if (ws.settlePr) await ws.settlePr(pr4);
+        const adminMergeRes = await githubRestJsonRequest({
+          url: `${apiBaseUrl}/repos/${encodedRepoPath}/pulls/${pr4.prNumber}/merge`,
+          method: "PUT",
+          token: adminToken,
+          body: {
+            sha: pr4.headSha,
+            merge_method: "merge",
+          },
+          httpRequest,
+        });
+        if (
+          adminMergeRes.status >= 200 &&
+          adminMergeRes.status < 300 &&
+          isPlainObject(adminMergeRes.data) &&
+          adminMergeRes.data.merged === true
+        ) {
+          step4 = {
+            verdict: "passed",
+            detail: `Admin merge succeeded on PR #${pr4.prNumber}.`,
+          };
+        } else {
+          step4 = {
+            verdict: "failed",
+            detail: `Admin merge response on PR #${pr4.prNumber} did not confirm merged=true.`,
+          };
+        }
+      } catch (err) {
+        const detail = err instanceof GitHubRestError ? err.message : formatErrorDetail(err);
+        step4 = { verdict: "failed", detail: `Admin merge failed: ${detail}` };
+      }
+
+      // === Step 5 (per C7): L3 lock check passes on baseline, then fails when bypass actor covering agent is added ===
+      opts.onPhaseStart?.(5);
+      const step5Dir = mkdtempSync(join(tmpdir(), "fullsend-canary-step0-l3-"));
+      try {
+        const tempConfigPath = join(step5Dir, "config.json");
+        writeFileSync(
+          tempConfigPath,
+          JSON.stringify({
+            lockedRepos: [fixtureRepo],
+            githubApp: {
+              appId: effectiveAppId,
             },
+          }),
+          "utf8",
+        );
+        const step5Env: Record<string, string | undefined> = {
+          FULLSEND_CONFIG_PATH: tempConfigPath,
+          FULLSEND_GITHUB_API_URL: apiBaseUrl,
+        };
+
+        const baselineL3 = await runStartLockCheck({
+          cliRepo: fixtureRepo,
+          env: step5Env,
+          httpRequest,
+          agentTokenResolver: () => agentToken,
+          appTokenProvider,
+        });
+
+        if (!baselineL3.ok) {
+          step5 = {
+            verdict: "failed",
+            detail: `Baseline L3 lock check refused: ${baselineL3.question}`,
+          };
+        } else {
+          const targetRulesetId =
+            observedRulesetId ??
+            (await discoverUpdateRulesetId({
+              apiBaseUrl,
+              encodedRepoPath,
+              defaultBranch,
+              token: adminToken,
+              httpRequest,
+            }));
+          const rulesetUrl = `${apiBaseUrl}/repos/${encodedRepoPath}/rulesets/${targetRulesetId}`;
+          const adminReadRes = await githubRestJsonRequest({
+            url: rulesetUrl,
+            token: adminToken,
             httpRequest,
           });
+          if (!isPlainObject(adminReadRes.data)) {
+            step5 = {
+              verdict: "failed",
+              detail: `Admin GET ruleset ${targetRulesetId} did not return a JSON object.`,
+            };
+          } else {
+            const orig = adminReadRes.data;
+            const originalActors = Array.isArray(orig.bypass_actors) ? orig.bypass_actors : [];
+            const baseRulesetBody: Record<string, unknown> = {
+              ...(typeof orig.name === "string" ? { name: orig.name } : {}),
+              ...(typeof orig.target === "string" ? { target: orig.target } : {}),
+              ...(typeof orig.enforcement === "string" ? { enforcement: orig.enforcement } : {}),
+              ...(isPlainObject(orig.conditions) ? { conditions: orig.conditions } : {}),
+              ...(Array.isArray(orig.rules) ? { rules: orig.rules } : {}),
+            };
 
-          try {
-            const mutatedL3 = await runStartLockCheck({
-              cliRepo: fixtureRepo,
-              env: step5Env,
+            await githubRestJsonRequest({
+              url: rulesetUrl,
+              method: "PUT",
+              token: adminToken,
+              body: {
+                ...baseRulesetBody,
+                bypass_actors: [...originalActors, CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR],
+              },
               httpRequest,
-              agentTokenResolver: () => agentToken,
-              appTokenProvider,
             });
-            if (!mutatedL3.ok) {
-              step5 = {
-                verdict: "passed",
-                detail: "L3 lock check passed on baseline and refused after adding a bypass actor covering the agent user.",
-              };
-            } else {
-              step5 = {
-                verdict: "failed",
-                detail: "L3 lock check unexpectedly passed after adding a bypass actor covering the agent user.",
-              };
-            }
-          } finally {
+
             try {
-              await githubRestJsonRequest({
-                url: rulesetUrl,
-                method: "PUT",
-                token: adminToken,
-                body: {
-                  ...baseRulesetBody,
-                  bypass_actors: originalActors,
-                },
+              const mutatedL3 = await runStartLockCheck({
+                cliRepo: fixtureRepo,
+                env: step5Env,
                 httpRequest,
+                agentTokenResolver: () => agentToken,
+                appTokenProvider,
               });
-            } catch {
-              // Best-effort restore so Step 6 and live fixture repo return to baseline L1 ruleset.
+              if (!mutatedL3.ok) {
+                step5 = {
+                  verdict: "passed",
+                  detail: "L3 lock check passed on baseline and refused after adding a bypass actor covering the agent user.",
+                };
+              } else {
+                step5 = {
+                  verdict: "failed",
+                  detail: "L3 lock check unexpectedly passed after adding a bypass actor covering the agent user.",
+                };
+              }
+            } finally {
+              try {
+                await githubRestJsonRequest({
+                  url: rulesetUrl,
+                  method: "PUT",
+                  token: adminToken,
+                  body: {
+                    ...baseRulesetBody,
+                    bypass_actors: originalActors,
+                  },
+                  httpRequest,
+                });
+              } catch {
+                // Best-effort restore so Step 6 and live fixture repo return to baseline L1 ruleset.
+              }
             }
           }
         }
+      } catch (err) {
+        const detail = err instanceof GitHubRestError ? err.message : formatErrorDetail(err);
+        step5 = { verdict: "failed", detail: `Step 5 error: ${detail}` };
+      } finally {
+        rmSync(step5Dir, { recursive: true, force: true });
       }
-    } catch (err) {
-      const detail = err instanceof GitHubRestError ? err.message : formatErrorDetail(err);
-      step5 = { verdict: "failed", detail: `Step 5 error: ${detail}` };
+
+      // === Step 6: App-token getChecksPolicy + one agent-user ci_wait pass on BLOCKED PR reach ready ===
+      opts.onPhaseStart?.(6);
+      try {
+        const ws = await ensureWorkspace();
+        const pr6 = await ws.preparePr({
+          label: "step6-ci-wait-ready",
+          baseBranch: defaultBranch,
+          files: [{ path: "canary-step0/step6-ci-wait.txt", content: "Canary Step 6 ci_wait readiness check" }],
+        });
+        const settled = ws.settlePr
+          ? await ws.settlePr(pr6)
+          : { elapsedSinceHeadObservedMs: 0 };
+        const step6PrClient = new GhPrClient({
+          appTokenProvider,
+          runGh: (args, stdin) => runGh(args, { token: agentToken, stdin }),
+          runGhWithEnv: (args, envOverrides) =>
+            runGh(args, { token: envOverrides?.GH_TOKEN ?? agentToken }),
+        });
+
+        const pass = await runSingleCiWaitPass({
+          prClient: step6PrClient,
+          repo: fixtureRepo,
+          prNumber: pr6.prNumber,
+          baseBranch: defaultBranch,
+          headSha: pr6.headSha,
+          lockedRepo: true,
+          elapsedSinceHeadObservedMs: settled.elapsedSinceHeadObservedMs,
+        });
+
+        if (pass.ready && pass.snapshot.mergeStateStatus === "BLOCKED") {
+          step6 = {
+            verdict: "passed",
+            detail: `getChecksPolicy (App token) + single ci_wait pass (agent token) reached ready on BLOCKED PR #${pr6.prNumber}.`,
+          };
+        } else {
+          step6 = {
+            verdict: "failed",
+            detail: `ci_wait pass did not reach ready on BLOCKED PR #${pr6.prNumber} (policyResolved=${pass.policy.requiredPolicyResolved}, requiredWorkflowCount=${pass.policy.requiredWorkflowCount ?? 0}, state=${pass.snapshot.state}, mergeStateStatus=${pass.snapshot.mergeStateStatus ?? "unknown"}).`,
+          };
+        }
+      } catch (err) {
+        step6 = { verdict: "failed", detail: `Step 6 error: ${formatErrorDetail(err)}` };
+      }
     } finally {
-      rmSync(step5Dir, { recursive: true, force: true });
-    }
-
-    // === Step 6: App-token getChecksPolicy + one agent-user ci_wait pass on BLOCKED PR reach ready ===
-    opts.onPhaseStart?.(6);
-    try {
-      const ws = await ensureWorkspace();
-      const pr6 = await ws.preparePr({
-        label: "step6-ci-wait-ready",
-        baseBranch: defaultBranch,
-        files: [{ path: "canary-step0/step6-ci-wait.txt", content: "Canary Step 6 ci_wait readiness check" }],
-      });
-      const settled = ws.settlePr
-        ? await ws.settlePr(pr6)
-        : { elapsedSinceHeadObservedMs: 0 };
-      const step6PrClient = new GhPrClient({
-        appTokenProvider,
-        runGh: (args, stdin) => runGh(args, { token: agentToken, stdin }),
-        runGhWithEnv: (args, envOverrides) =>
-          runGh(args, { token: envOverrides?.GH_TOKEN ?? agentToken }),
-      });
-
-      const pass = await runSingleCiWaitPass({
-        prClient: step6PrClient,
-        repo: fixtureRepo,
-        prNumber: pr6.prNumber,
-        baseBranch: defaultBranch,
-        headSha: pr6.headSha,
-        lockedRepo: true,
-        elapsedSinceHeadObservedMs: settled.elapsedSinceHeadObservedMs,
-      });
-
-      if (pass.ready && pass.snapshot.mergeStateStatus === "BLOCKED") {
-        step6 = {
-          verdict: "passed",
-          detail: `getChecksPolicy (App token) + single ci_wait pass (agent token) reached ready on BLOCKED PR #${pr6.prNumber}.`,
-        };
-      } else {
-        step6 = {
-          verdict: "failed",
-          detail: `ci_wait pass did not reach ready on BLOCKED PR #${pr6.prNumber} (policyResolved=${pass.policy.requiredPolicyResolved}, requiredWorkflowCount=${pass.policy.requiredWorkflowCount ?? 0}, state=${pass.snapshot.state}, mergeStateStatus=${pass.snapshot.mergeStateStatus ?? "unknown"}).`,
-        };
+      if (workspace?.cleanup) {
+        await workspace.cleanup();
       }
-    } catch (err) {
-      step6 = { verdict: "failed", detail: `Step 6 error: ${formatErrorDetail(err)}` };
-    }
-  } finally {
-    if (workspace?.cleanup) {
-      await workspace.cleanup();
     }
   }
 
@@ -1193,7 +1228,8 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
     steps.step3.verdict === "passed" &&
     steps.step4.verdict === "passed" &&
     steps.step5.verdict === "passed" &&
-    steps.step6.verdict === "passed";
+    steps.step6.verdict === "passed" &&
+    observationError === null;
 
   const report: CanaryStep0Report = {
     variant: "step_0",
@@ -1202,6 +1238,7 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
     c7Observation: {
       rulesetId: observedRulesetId,
       bypassActorsPresent,
+      error: observationError,
     },
     steps,
     hardStop,
@@ -1215,7 +1252,7 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
     stdoutWrite(
       [
         `Canary Step 0 (${fixtureRepo}): ${ok ? "PASS" : "FAIL"}`,
-        `  C7 observation: ruleset=${observedRulesetId ?? "unknown"} bypass_actors=${bypassActorsPresent ? "present" : "absent"}`,
+        `  C7 observation: ruleset=${observedRulesetId ?? "unknown"} bypass_actors=${bypassActorsPresent ? "present" : "absent"}${observationError === null ? "" : ` error=${observationError}`}`,
         `  Step 1 (locked GateMergeRunner + .github/workflows): ${steps.step1.verdict} — ${steps.step1.detail}`,
         `  Step 2 (agent gh pr merge refused): ${steps.step2.verdict} — ${steps.step2.detail}`,
         `  Step 3 (agent git push to ${defaultBranch} refused): ${steps.step3.verdict} — ${steps.step3.detail}`,

@@ -141,6 +141,106 @@ describe("Canary Step 0 hermetic unit tests", () => {
       }),
     ).rejects.toThrow('owner.type === "Organization"');
 
+    // 3b. A failed App-token C7 lookup still emits the full structured report and exits non-zero.
+    // Ruleset GET refused (HTTP 403): the error is recorded and steps 1-6 still run and are reported.
+    const runWithObservationFailure = async (failingPath: "repo" | "ruleset") => {
+      let out = "";
+      let err = "";
+      const res = await runCanaryStep0({
+        explicitOptIn: true,
+        fixtureRepo: "BrettHamlin/fixture",
+        agentToken: "tok_agent",
+        adminToken: "tok_admin",
+        appPrivateKeyPath: "/fake/key.pem",
+        stdoutWrite: (c) => {
+          out += c;
+        },
+        stderrWrite: (c) => {
+          err += c;
+        },
+        deps: {
+          appTokenProvider: { getInstallationToken: async () => "tok_app" },
+          httpRequest: async (url, init) => {
+            const forbidden = { status: 403, headers: {}, text: async () => JSON.stringify({ message: "Forbidden" }) };
+            if (url === "https://api.github.com/repos/BrettHamlin/fixture") {
+              if (failingPath === "repo") return forbidden;
+              return {
+                status: 200,
+                headers: {},
+                text: async () =>
+                  JSON.stringify({ default_branch: "main", owner: { login: "BrettHamlin", type: "User" } }),
+              };
+            }
+            if (url.endsWith("/rules/branches/main?per_page=100")) {
+              return { status: 200, headers: {}, text: async () => JSON.stringify([{ type: "update", ruleset_id: 9 }]) };
+            }
+            if (url.endsWith("/rulesets/9") && init?.headers?.Authorization === "Bearer tok_app") return forbidden;
+            return { status: 404, headers: {}, text: async () => JSON.stringify({ message: "Not Found" }) };
+          },
+          runGh: () => ({ exitCode: 1, stdout: "", stderr: "refused" }),
+          gitPush: () => ({ exitCode: 1, stdout: "", stderr: "refused" }),
+          createWorkspace: () => ({
+            preparePr: async () => {
+              throw new Error("no pr");
+            },
+            prepareDirectPushCommit: async () => ({ commitSha: "0".repeat(40), repoRoot: "/tmp" }),
+          }),
+        },
+      });
+      return { res, out, err };
+    };
+
+    const rulesetFail = await runWithObservationFailure("ruleset");
+    expect(rulesetFail.res.status).toBe("completed");
+    expect(rulesetFail.res.exitCode).toBe(2);
+    expect(JSON.parse(rulesetFail.out)).toEqual(rulesetFail.res.report);
+    expect(rulesetFail.res.report?.ok).toBe(false);
+    expect(rulesetFail.res.report?.c7Observation).toEqual({
+      rulesetId: 9,
+      bypassActorsPresent: false,
+      error:
+        "App-token ruleset lookup failed: GitHub REST GET https://api.github.com/repos/BrettHamlin/fixture/rulesets/9 returned HTTP 403: Forbidden",
+    });
+    expect(rulesetFail.res.report?.steps.step1).toEqual({ verdict: "failed", detail: "Step 1 error: no pr" });
+    expect(rulesetFail.res.report?.steps.step2).toEqual({ verdict: "failed", detail: "Step 2 error: no pr" });
+    expect(rulesetFail.res.report?.steps.step3).toEqual({
+      verdict: "passed",
+      detail: "Agent git push to 'main' was refused (exit 1).",
+    });
+    expect(rulesetFail.res.report?.hardStopSteps).toEqual([1, 5, 6]);
+    expect(rulesetFail.err).toBe(
+      "HARD STOP (failed step(s) 1, 5, 6): the build must stop and the design goes back to the council.\n",
+    );
+
+    // Repository GET refused: the fixture cannot be confirmed user-owned, so no step runs against it.
+    const repoFail = await runWithObservationFailure("repo");
+    const repoError =
+      "App-token repository lookup failed: GitHub REST GET https://api.github.com/repos/BrettHamlin/fixture returned HTTP 403: Forbidden";
+    const notExecuted = {
+      verdict: "failed" as const,
+      detail: `not executed: the C7 observation could not verify the fixture repo (${repoError}).`,
+    };
+    const expectedRepoFailReport: CanaryStep0Report = {
+      variant: "step_0",
+      fixtureRepo: "BrettHamlin/fixture",
+      ok: false,
+      c7Observation: { rulesetId: null, bypassActorsPresent: false, error: repoError },
+      steps: {
+        step1: notExecuted,
+        step2: notExecuted,
+        step3: notExecuted,
+        step4: notExecuted,
+        step5: notExecuted,
+        step6: notExecuted,
+      },
+      hardStop: true,
+      hardStopSteps: [1, 5, 6],
+      hardStopMessage:
+        "HARD STOP (failed step(s) 1, 5, 6): the build must stop and the design goes back to the council.",
+    };
+    expect(repoFail.res).toEqual({ status: "completed", exitCode: 2, report: expectedRepoFailReport });
+    expect(JSON.parse(repoFail.out)).toEqual(expectedRepoFailReport);
+
     // 4. C7 observation records both present (true) and absent (false) before any step 1-6 operation;
     // absence alone does not fail any step.
     expect(await evaluateCanaryStep0({})).toEqual(expectedPassingOutput(true));
@@ -575,6 +675,7 @@ describe("Canary Step 0 hermetic unit tests", () => {
       c7Observation: {
         rulesetId: 9,
         bypassActorsPresent: false,
+        error: null,
       },
       steps: {
         step1: { verdict: "failed", detail: "Step 1 error: no pr" },

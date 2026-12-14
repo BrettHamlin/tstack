@@ -404,7 +404,7 @@ describe("Canary Step 0 suite variant journey", () => {
       expect(passReport.variant).toBe("step_0");
       expect(passReport.fixtureRepo).toBe("BrettHamlin/throwaway-canary");
       expect(passReport.ok).toBe(true);
-      expect(passReport.c7Observation).toEqual({ rulesetId: 7701, bypassActorsPresent: true });
+      expect(passReport.c7Observation).toEqual({ rulesetId: 7701, bypassActorsPresent: true, error: null });
       expect({
         step1: passReport.steps.step1.verdict,
         step2: passReport.steps.step2.verdict,
@@ -435,12 +435,21 @@ describe("Canary Step 0 suite variant journey", () => {
       expect(trace.filter((entry) => entry.startsWith("git:push:"))).toEqual([
         `git:push:origin:${shas[0]}:refs/heads/main:ghp_journey_agent_tok`,
       ]);
-      // Each Step 1 PR settles before its locked dispatch; the Step 6 PR settles before ci_wait.
-      expect(trace.filter((entry) => entry.startsWith("settlePr:") || entry.startsWith("dispatch:"))).toEqual([
+      // Each Step 1 PR settles before its locked dispatch and App merge, the Step 4 PR settles before
+      // the admin merge PUT, and the Step 6 PR settles before ci_wait.
+      expect(
+        trace.filter(
+          (entry) => entry.startsWith("settlePr:") || entry.startsWith("dispatch:") || entry.startsWith("http:PUT-merge:"),
+        ),
+      ).toEqual([
         "settlePr:1",
         "dispatch:1",
+        "http:PUT-merge:1:Bearer ghs_journey_app_tok",
         "settlePr:2",
         "dispatch:2",
+        "http:PUT-merge:2:Bearer ghs_journey_app_tok",
+        "settlePr:4",
+        "http:PUT-merge:4:Bearer ghp_journey_admin_tok",
         "settlePr:5",
       ]);
       expect(prs.get(2)?.changedFiles).toEqual([".github/workflows/canary-step0.yml"]);
