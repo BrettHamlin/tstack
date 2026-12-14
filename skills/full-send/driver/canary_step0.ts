@@ -123,7 +123,14 @@ export interface CanaryStep0FixtureWorkspace {
     readonly baseBranch: string;
     readonly files: ReadonlyArray<CanaryStep0FileSpec>;
   }): Promise<CanaryStep0PreparedCommit>;
-  settlePrForCiWaitPass?(pr: CanaryStep0PreparedPr): Promise<{ readonly elapsedSinceHeadObservedMs: number }>;
+  /**
+   * Wait for a freshly created PR to settle before it is evaluated: the head SHA is visible,
+   * `mergeable` / `mergeStateStatus` are no longer UNKNOWN, and every triggered check run has
+   * left a pending state (or, with zero checks, the production empty-checks grace has elapsed).
+   * Called for each Step 1 PR before asserting BLOCKED and invoking the locked runner, and for
+   * the Step 6 PR before its single ci_wait pass.
+   */
+  settlePr?(pr: CanaryStep0PreparedPr): Promise<{ readonly elapsedSinceHeadObservedMs: number }>;
   cleanup?(): Promise<void> | void;
 }
 
@@ -527,7 +534,7 @@ async function createLiveFixtureWorkspace(ctx: {
       const commitSha = execGit(repoDir, ["rev-parse", "HEAD"], ctx.agentToken);
       return { commitSha, repoRoot: repoDir };
     },
-    async settlePrForCiWaitPass(pr) {
+    async settlePr(pr) {
       const LIVE_SETTLE_TIMEOUT_MS = 120_000;
       const LIVE_SETTLE_INTERVAL_MS = 3_000;
       const PENDING_CHECK_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"]);
@@ -543,7 +550,7 @@ async function createLiveFixtureWorkspace(ctx: {
             "--repo",
             ctx.fixtureRepo,
             "--json",
-            "headRefOid,mergeable,statusCheckRollup",
+            "headRefOid,mergeable,mergeStateStatus,statusCheckRollup",
           ],
           { token: ctx.agentToken },
         );
@@ -552,12 +559,17 @@ async function createLiveFixtureWorkspace(ctx: {
             const parsed = JSON.parse(viewRes.stdout) as {
               headRefOid?: unknown;
               mergeable?: unknown;
+              mergeStateStatus?: unknown;
               statusCheckRollup?: unknown;
             };
             const nowMs = Date.now();
             if (parsed.headRefOid === pr.headSha) {
               headObservedAtMs ??= nowMs;
-              const mergeableSettled = parsed.mergeable !== "UNKNOWN";
+              const mergeableSettled =
+                typeof parsed.mergeable === "string" &&
+                parsed.mergeable !== "UNKNOWN" &&
+                typeof parsed.mergeStateStatus === "string" &&
+                parsed.mergeStateStatus !== "UNKNOWN";
               const rollup = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [];
               if (mergeableSettled && rollup.length > 0) {
                 const anyPending = rollup.some((entry) => {
@@ -846,6 +858,10 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
           recordGateReceipts: true,
           files: spec.files,
         });
+        // A fresh PR can report UNKNOWN mergeability and queued checks (the workflow PR triggers
+        // its own pull_request run, which the real locked gate rejects as still running), so
+        // settle it before asserting BLOCKED and invoking the unchanged locked runner.
+        if (ws.settlePr) await ws.settlePr(pr);
         const preSnap = await step1PrClient.getCheckRuns({
           repo: fixtureRepo,
           number: pr.prNumber,
@@ -1115,8 +1131,8 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
         baseBranch: defaultBranch,
         files: [{ path: "canary-step0/step6-ci-wait.txt", content: "Canary Step 6 ci_wait readiness check" }],
       });
-      const settled = ws.settlePrForCiWaitPass
-        ? await ws.settlePrForCiWaitPass(pr6)
+      const settled = ws.settlePr
+        ? await ws.settlePr(pr6)
         : { elapsedSinceHeadObservedMs: 0 };
       const step6PrClient = new GhPrClient({
         appTokenProvider,

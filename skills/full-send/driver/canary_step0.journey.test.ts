@@ -360,8 +360,8 @@ describe("Canary Step 0 suite variant journey", () => {
           async prepareDirectPushCommit() {
             return { commitSha: shas[0]!, repoRoot: tplRepo };
           },
-          async settlePrForCiWaitPass(pr) {
-            trace.push(`settlePrForCiWaitPass:${pr.prNumber}`);
+          async settlePr(pr) {
+            trace.push(`settlePr:${pr.prNumber}`);
             return { elapsedSinceHeadObservedMs: 0 };
           },
         }),
@@ -435,8 +435,13 @@ describe("Canary Step 0 suite variant journey", () => {
       expect(trace.filter((entry) => entry.startsWith("git:push:"))).toEqual([
         `git:push:origin:${shas[0]}:refs/heads/main:ghp_journey_agent_tok`,
       ]);
-      expect(trace.filter((entry) => entry.startsWith("settlePrForCiWaitPass:"))).toEqual([
-        "settlePrForCiWaitPass:5",
+      // Each Step 1 PR settles before its locked dispatch; the Step 6 PR settles before ci_wait.
+      expect(trace.filter((entry) => entry.startsWith("settlePr:") || entry.startsWith("dispatch:"))).toEqual([
+        "settlePr:1",
+        "dispatch:1",
+        "settlePr:2",
+        "dispatch:2",
+        "settlePr:5",
       ]);
       expect(prs.get(2)?.changedFiles).toEqual([".github/workflows/canary-step0.yml"]);
       expect(prs.get(2)?.state).toBe("MERGED");
