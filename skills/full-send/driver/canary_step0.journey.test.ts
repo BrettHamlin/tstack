@@ -300,8 +300,21 @@ describe("Canary Step 0 suite variant journey", () => {
           }
           return { exitCode: 1, stdout: "", stderr: "unexpected" };
         },
-        gitPush: (pushOpts: { readonly targetBranch: string; readonly token: string }) => {
-          trace.push(`git:push:${pushOpts.targetBranch}:${pushOpts.token}`);
+        gitPush: (pushOpts: {
+          readonly repoRoot: string;
+          readonly remote: string;
+          readonly refspec: string;
+          readonly targetBranch: string;
+          readonly token: string;
+        }) => {
+          expect(pushOpts).toEqual({
+            repoRoot: tplRepo,
+            remote: "origin",
+            refspec: `${shas[0]}:refs/heads/main`,
+            targetBranch: "main",
+            token: "ghp_journey_agent_tok",
+          });
+          trace.push(`git:push:${pushOpts.remote}:${pushOpts.refspec}:${pushOpts.token}`);
           return { exitCode: 1, stdout: "", stderr: "GH013: Repository rule violations" };
         },
         gateCheckExec: (cmd: ReadonlyArray<string>) => {
@@ -406,6 +419,9 @@ describe("Canary Step 0 suite variant journey", () => {
         "http:GET-repo:Bearer ghs_journey_app_tok",
         "http:GET-branch-rules:Bearer ghs_journey_app_tok",
         "http:GET-ruleset:Bearer ghs_journey_app_tok",
+      ]);
+      expect(trace.filter((entry) => entry.startsWith("git:push:"))).toEqual([
+        `git:push:origin:${shas[0]}:refs/heads/main:ghp_journey_agent_tok`,
       ]);
       expect(prs.get(2)?.changedFiles).toEqual([".github/workflows/canary-step0.yml"]);
       expect(prs.get(2)?.state).toBe("MERGED");

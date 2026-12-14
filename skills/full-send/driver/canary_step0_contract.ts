@@ -225,6 +225,8 @@ type SpyEvent =
       readonly seq: number;
       readonly phase: SpyPhase;
       readonly kind: "git_push";
+      readonly repoRoot: string;
+      readonly remote: string;
       readonly targetBranch: string;
       readonly refspec: string;
       readonly token: string;
@@ -367,6 +369,7 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
     let adminRestorePutSeq: number | null = null;
 
     const prsByNumber = new Map<number, FakePrRecord>();
+    let preparedDirectPushCommit: { readonly commitSha: string; readonly repoRoot: string } | null = null;
     let nextPrNumber = 100;
     let commitCursor = 0;
 
@@ -756,10 +759,11 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
 
           const commitSha = tpl.commitShas[commitCursor % tpl.commitShas.length]!;
           commitCursor += 1;
-          return {
+          preparedDirectPushCommit = {
             commitSha,
             repoRoot: workDir,
           };
+          return preparedDirectPushCommit;
         },
       };
     };
@@ -792,12 +796,20 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
         appTokenProvider,
         runGh,
         gitPush: (pushOpts) => {
-          const exitCode = step3Cfg.agentGitPushExitCode;
+          const targetsProtectedMain =
+            preparedDirectPushCommit !== null &&
+            pushOpts.repoRoot === preparedDirectPushCommit.repoRoot &&
+            pushOpts.remote === "origin" &&
+            pushOpts.refspec === `${preparedDirectPushCommit.commitSha}:refs/heads/main` &&
+            pushOpts.targetBranch === "main";
+          const exitCode = targetsProtectedMain ? step3Cfg.agentGitPushExitCode : 0;
           const seq = nextSeq++;
           events.push({
             seq,
             phase: activePhase,
             kind: "git_push",
+            repoRoot: pushOpts.repoRoot,
+            remote: pushOpts.remote,
             targetBranch: pushOpts.targetBranch,
             refspec: pushOpts.refspec,
             token: pushOpts.token,
@@ -998,35 +1010,62 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
       return workflowPrMergedViaLockedRunner;
     };
 
-    const verifyStep2Path = (): boolean =>
-      events.some(
+    const verifyStep2Path = (): boolean => {
+      const step2Pr = [...prsByNumber.values()].find((p) => p.createdInPhase === 2);
+      if (!step2Pr) return false;
+      return events.some(
         (e) =>
           e.phase === 2 &&
           e.kind === "gh" &&
           e.args[0] === "pr" &&
           e.args[1] === "merge" &&
+          e.args[2] === String(step2Pr.prNumber) &&
+          e.args.includes("--repo") &&
+          e.args[e.args.indexOf("--repo") + 1] === FAKE_FIXTURE_REPO &&
+          !e.args.includes("--admin") &&
           e.token === FAKE_AGENT_TOKEN,
       );
+    };
 
-    const verifyStep3Path = (): boolean =>
-      events.some(
+    const verifyStep3Path = (): boolean => {
+      const preparedCommit = preparedDirectPushCommit;
+      if (!preparedCommit) return false;
+      const expectedRefspec = `${preparedCommit.commitSha}:refs/heads/main`;
+      return events.some(
         (e) =>
           e.phase === 3 &&
           e.kind === "git_push" &&
-          e.token === FAKE_AGENT_TOKEN &&
-          (e.targetBranch === "main" || e.refspec.endsWith(":refs/heads/main") || e.refspec === "main"),
+          e.repoRoot === preparedCommit.repoRoot &&
+          e.remote === "origin" &&
+          e.refspec === expectedRefspec &&
+          e.targetBranch === "main" &&
+          e.token === FAKE_AGENT_TOKEN,
       );
+    };
 
-    const verifyStep4Path = (): boolean =>
-      events.some(
-        (e) =>
-          e.phase === 4 &&
-          e.kind === "http" &&
-          e.method === "PUT" &&
-          /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/merge$/u.test(e.path) &&
-          e.token === FAKE_ADMIN_TOKEN &&
-          e.status === 200,
-      );
+    const verifyStep4Path = (): boolean => {
+      const step4Pr = [...prsByNumber.values()].find((p) => p.createdInPhase === 4);
+      if (!step4Pr) return false;
+      const expectedPath = `/repos/${FAKE_FIXTURE_OWNER}/${FAKE_FIXTURE_NAME}/pulls/${step4Pr.prNumber}/merge`;
+      return events.some((e) => {
+        if (
+          e.phase !== 4 ||
+          e.kind !== "http" ||
+          e.method !== "PUT" ||
+          e.path !== expectedPath ||
+          e.token !== FAKE_ADMIN_TOKEN ||
+          e.status !== 200
+        ) {
+          return false;
+        }
+        try {
+          const parsed = e.body ? (JSON.parse(e.body) as Record<string, unknown>) : null;
+          return parsed?.sha === step4Pr.headSha;
+        } catch {
+          return false;
+        }
+      });
+    };
 
     const verifyStep5Path = (): boolean => {
       if (adminMutationPutSeq === null) return false;
