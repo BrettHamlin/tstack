@@ -492,6 +492,22 @@ describe("Canary Step 0 hermetic unit tests", () => {
       }),
     ).toEqual(expectedStep5Failed(false));
 
+    // R5-1: post-mutation L3 refusals caused by ruleset lookup failures (not the mutated bypass policy) fail Step 5.
+    for (const step5 of [
+      { postMutationAppRulesetStatus: 503 },
+      { postMutationAppRulesetStatus: 403 },
+      { postMutationAgentRulesetStatus: 401 },
+      { postMutationAgentRulesetStatus: 503 },
+    ]) {
+      expect(await evaluateCanaryStep0({ step5 })).toEqual(expectedStep5Failed(true));
+      expect(
+        await evaluateCanaryStep0({
+          ruleset: { bypassActorsInAppResponse: "absent" },
+          step5: { agentCanBypassAfterMutation: "pull_request", ...step5 },
+        }),
+      ).toEqual(expectedStep5Failed(false));
+    }
+
     // Step 6: unresolved policy, required workflows > 0, or pending/failed check runs fail Step 6 (hardStop [6]).
     for (const step6 of [
       { policyResolved: false },

@@ -67,6 +67,10 @@ export interface CanaryStep0Step5Knobs {
   readonly mutationSucceeds?: boolean;
   readonly agentCanBypassAfterMutation?: "always" | "pull_request" | "never";
   readonly mutatedActorVisibleToApp?: boolean;
+  /** HTTP status for the App-token ruleset GET while the mutation is applied (null = normal 200). */
+  readonly postMutationAppRulesetStatus?: number | null;
+  /** HTTP status for the agent-token ruleset GET while the mutation is applied (null = normal 200). */
+  readonly postMutationAgentRulesetStatus?: number | null;
 }
 
 export interface CanaryStep0Step6Knobs {
@@ -353,6 +357,8 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
     mutationSucceeds: input.step5?.mutationSucceeds ?? true,
     agentCanBypassAfterMutation: input.step5?.agentCanBypassAfterMutation ?? "always",
     mutatedActorVisibleToApp: input.step5?.mutatedActorVisibleToApp ?? true,
+    postMutationAppRulesetStatus: input.step5?.postMutationAppRulesetStatus ?? null,
+    postMutationAgentRulesetStatus: input.step5?.postMutationAgentRulesetStatus ?? null,
   };
   const step6Cfg = {
     policyResolved: input.step6?.policyResolved ?? true,
@@ -460,6 +466,12 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
       }
 
       if (method === "GET" && path === `${repoPrefix}/rulesets/${FAKE_RULESET_ID}`) {
+        if (rulesetMutated && token === FAKE_APP_TOKEN && step5Cfg.postMutationAppRulesetStatus !== null) {
+          return recordAndReturn(step5Cfg.postMutationAppRulesetStatus, { message: "Service Unavailable" });
+        }
+        if (rulesetMutated && token === FAKE_AGENT_TOKEN && step5Cfg.postMutationAgentRulesetStatus !== null) {
+          return recordAndReturn(step5Cfg.postMutationAgentRulesetStatus, { message: "Bad credentials" });
+        }
         if (token === FAKE_APP_TOKEN) {
           const payload: Record<string, unknown> = {
             id: FAKE_RULESET_ID,

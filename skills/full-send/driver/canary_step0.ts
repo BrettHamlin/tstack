@@ -1207,10 +1207,24 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
                 appTokenProvider,
               });
               if (!mutatedL3.ok) {
-                step5 = {
-                  verdict: "passed",
-                  detail: "L3 lock check passed on baseline and refused after adding a bypass actor covering the agent user.",
-                };
+                // R5-1: runStartLockCheck is fail-closed, so a refusal alone is not evidence. Only a refusal
+                // caused by the mutated ruleset's bypass policy certifies Step 5; lookup/API failures fail it.
+                const refusal = mutatedL3.bypassPolicyRefusal;
+                if (refusal !== undefined && refusal.rulesetId === targetRulesetId) {
+                  const reason =
+                    refusal.kind === "agent_can_bypass"
+                      ? "agent current_user_can_bypass is no longer \"never\""
+                      : "bypass_actors no longer match the L1 allowlist";
+                  step5 = {
+                    verdict: "passed",
+                    detail: `L3 lock check passed on baseline and refused after adding a bypass actor covering the agent user (ruleset ${targetRulesetId}: ${reason}).`,
+                  };
+                } else {
+                  step5 = {
+                    verdict: "failed",
+                    detail: `L3 lock check refused after the bypass mutation for a reason unrelated to the mutated bypass policy on ruleset ${targetRulesetId}, so bypass detection was not verified: ${mutatedL3.question}`,
+                  };
+                }
               } else {
                 step5 = {
                   verdict: "failed",

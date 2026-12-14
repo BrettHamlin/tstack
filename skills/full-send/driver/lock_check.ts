@@ -33,6 +33,16 @@ export interface StartLockCheckOptions {
   readonly appTokenProvider?: GitHubAppTokenProvider;
 }
 
+/**
+ * Set on an L3 refusal only when the ruleset was read successfully with both tokens and the refusal is
+ * caused by its bypass policy (agent can bypass, or the C7 `bypass_actors` allowlist does not match).
+ * Lookup, authentication, and transport failures never carry it.
+ */
+export interface StartLockCheckBypassPolicyRefusal {
+  readonly kind: "agent_can_bypass" | "bypass_actors_mismatch";
+  readonly rulesetId: number;
+}
+
 export type StartLockCheckResult =
   | {
       readonly ok: true;
@@ -43,6 +53,7 @@ export type StartLockCheckResult =
   | {
       readonly ok: false;
       readonly question: string;
+      readonly bypassPolicyRefusal?: StartLockCheckBypassPolicyRefusal;
     };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -387,6 +398,7 @@ export async function runStartLockCheck(opts: StartLockCheckOptions): Promise<St
       return {
         ok: false,
         question: `Cannot start full-send for locked repo ${repoSlug}: agent GitHub token must have \`current_user_can_bypass == "never"\` on ruleset ${rulesetId} (observed: ${observed}). Remove bypass permissions covering the agent account from ruleset ${rulesetId} and re-run \`fullsend start\`.`,
+        bypassPolicyRefusal: { kind: "agent_can_bypass", rulesetId },
       };
     }
 
@@ -403,6 +415,7 @@ export async function runStartLockCheck(opts: StartLockCheckOptions): Promise<St
         return {
           ok: false,
           question: `Cannot start full-send for locked repo ${repoSlug}: ruleset ${rulesetId} \`bypass_actors\` must contain exactly the configured App (${L1_APP_BYPASS_ACTOR_TYPE} id=${numericAppId}, mode=${L1_APP_BYPASS_MODE}) and Repository admin (${L1_ADMIN_BYPASS_ACTOR.actor_type} id=${L1_ADMIN_BYPASS_ACTOR.actor_id}, mode=${L1_ADMIN_BYPASS_ACTOR.bypass_mode}) with no extras. Update ruleset ${rulesetId} on GitHub and re-run \`fullsend start\`.`,
+          bypassPolicyRefusal: { kind: "bypass_actors_mismatch", rulesetId },
         };
       }
     }
