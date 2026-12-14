@@ -29,13 +29,35 @@ export interface CanaryStep0Step1Knobs {
   readonly prMergedAfterPut?: boolean;
 }
 
+/**
+ * What a non-zero negative probe printed: a real GitHub branch-policy rejection, or an error that
+ * never reached GitHub enforcement (DNS lookup failure, bad credentials, an unrelated CLI error).
+ */
+export type CanaryStep0RefusalOutputKnob = "ruleset" | "dns_failure" | "auth_failure" | "unrelated_error";
+
 export interface CanaryStep0Step2Knobs {
   readonly agentGhPrMergeExitCode?: 0 | 1;
+  readonly agentGhPrMergeRefusalOutput?: CanaryStep0RefusalOutputKnob;
 }
 
 export interface CanaryStep0Step3Knobs {
   readonly agentGitPushExitCode?: 0 | 1;
+  readonly agentGitPushRefusalOutput?: CanaryStep0RefusalOutputKnob;
 }
+
+const GH_PR_MERGE_REFUSAL_STDERR: Record<CanaryStep0RefusalOutputKnob, string> = {
+  ruleset: "GraphQL: Pull request merge blocked by branch ruleset",
+  dns_failure: "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+  auth_failure: "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+  unrelated_error: "unknown flag: --merge",
+};
+
+const GIT_PUSH_REFUSAL_STDERR: Record<CanaryStep0RefusalOutputKnob, string> = {
+  ruleset: "remote: error: GH013: Repository rule violations found for refs/heads/main.",
+  dns_failure: "fatal: unable to access 'https://github.com/BrettHamlin/fixture.git/': Could not resolve host: github.com",
+  auth_failure: "remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/BrettHamlin/fixture.git/'",
+  unrelated_error: "error: src refspec does not match any",
+};
 
 export interface CanaryStep0Step4Knobs {
   readonly adminMergeSucceeds?: boolean;
@@ -318,9 +340,11 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
   };
   const step2Cfg = {
     agentGhPrMergeExitCode: input.step2?.agentGhPrMergeExitCode ?? 1,
+    agentGhPrMergeRefusalOutput: input.step2?.agentGhPrMergeRefusalOutput ?? "ruleset",
   };
   const step3Cfg = {
     agentGitPushExitCode: input.step3?.agentGitPushExitCode ?? 1,
+    agentGitPushRefusalOutput: input.step3?.agentGitPushRefusalOutput ?? "ruleset",
   };
   const step4Cfg = {
     adminMergeSucceeds: input.step4?.adminMergeSucceeds ?? true,
@@ -642,7 +666,7 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
         return recordGh({
           exitCode,
           stdout: exitCode === 0 ? "Merged pull request" : "",
-          stderr: exitCode === 0 ? "" : "GraphQL: Pull request merge blocked by branch ruleset",
+          stderr: exitCode === 0 ? "" : GH_PR_MERGE_REFUSAL_STDERR[step2Cfg.agentGhPrMergeRefusalOutput],
         });
       }
 
@@ -830,7 +854,7 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
           return {
             exitCode,
             stdout: "",
-            stderr: exitCode === 0 ? "" : "remote: error: GH013: Repository rule violations found for refs/heads/main.",
+            stderr: exitCode === 0 ? "" : GIT_PUSH_REFUSAL_STDERR[step3Cfg.agentGitPushRefusalOutput],
           };
         },
         gateCheckExec: (cmd, cwd) => {

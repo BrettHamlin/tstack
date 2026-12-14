@@ -3,6 +3,7 @@ import {
   CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR,
   CANARY_STEP0_WORKFLOW_CONTENT,
   type CanaryStep0Report,
+  classifyCanaryStep0Refusal,
   renderCanaryFixtureFileContent,
   runCanaryStep0,
 } from "./canary_step0.ts";
@@ -177,8 +178,12 @@ describe("Canary Step 0 hermetic unit tests", () => {
             if (url.endsWith("/rulesets/9") && init?.headers?.Authorization === "Bearer tok_app") return forbidden;
             return { status: 404, headers: {}, text: async () => JSON.stringify({ message: "Not Found" }) };
           },
-          runGh: () => ({ exitCode: 1, stdout: "", stderr: "refused" }),
-          gitPush: () => ({ exitCode: 1, stdout: "", stderr: "refused" }),
+          runGh: () => ({ exitCode: 1, stdout: "", stderr: "GraphQL: Repository rule violations found" }),
+          gitPush: () => ({
+            exitCode: 1,
+            stdout: "",
+            stderr: "remote: error: GH013: Repository rule violations found for refs/heads/main.",
+          }),
           createWorkspace: () => ({
             preparePr: async () => {
               throw new Error("no pr");
@@ -205,7 +210,8 @@ describe("Canary Step 0 hermetic unit tests", () => {
     expect(rulesetFail.res.report?.steps.step2).toEqual({ verdict: "failed", detail: "Step 2 error: no pr" });
     expect(rulesetFail.res.report?.steps.step3).toEqual({
       verdict: "passed",
-      detail: "Agent git push to 'main' was refused (exit 1).",
+      detail:
+        "Agent git push to 'main' was refused by GitHub branch policy (exit 1): remote: error: GH013: Repository rule violations found for refs/heads/main.",
     });
     expect(rulesetFail.res.report?.hardStopSteps).toEqual([1, 5, 6]);
     expect(rulesetFail.err).toBe(
@@ -323,6 +329,88 @@ describe("Canary Step 0 hermetic unit tests", () => {
       hardStopSteps: [],
       hardStopMessagePresent: false,
       exitNonZero: null,
+    });
+
+    // R4-1: a non-zero exit that never reached GitHub enforcement (DNS lookup failure, bad
+    // credentials, an unrelated CLI error) fails steps 2 and 3 instead of certifying a refusal.
+    for (const refusalOutput of ["dns_failure", "auth_failure", "unrelated_error"] as const) {
+      expect(await evaluateCanaryStep0({ step2: { agentGhPrMergeRefusalOutput: refusalOutput } })).toEqual({
+        ok: false,
+        refusedBeforeSteps: false,
+        anyGithubCallMade: true,
+        bypassActorsPresent: true,
+        bypassActorsObservedFirstWithAppToken: true,
+        steps: { ...ALL_PASSED_STEPS, step2: "failed" },
+        pathVerified: { ...ALL_VERIFIED_PATHS, step2: null },
+        structuredReportComplete: true,
+        hardStop: false,
+        hardStopSteps: [],
+        hardStopMessagePresent: false,
+        exitNonZero: null,
+      });
+      expect(await evaluateCanaryStep0({ step3: { agentGitPushRefusalOutput: refusalOutput } })).toEqual({
+        ok: false,
+        refusedBeforeSteps: false,
+        anyGithubCallMade: true,
+        bypassActorsPresent: true,
+        bypassActorsObservedFirstWithAppToken: true,
+        steps: { ...ALL_PASSED_STEPS, step3: "failed" },
+        pathVerified: { ...ALL_VERIFIED_PATHS, step3: null },
+        structuredReportComplete: true,
+        hardStop: false,
+        hardStopSteps: [],
+        hardStopMessagePresent: false,
+        exitNonZero: null,
+      });
+    }
+
+    // R4-1: refusal classification pins the evidence line for real GitHub policy rejections and
+    // rejects transport/auth/unrelated failures by their exact output.
+    expect(
+      classifyCanaryStep0Refusal("gh_pr_merge", {
+        exitCode: 1,
+        stdout: "",
+        stderr:
+          "X Pull request BrettHamlin/fixture#3 is not mergeable: the base branch policy prohibits the merge.\nTo have the pull request merged after all the requirements have been met, add the `--auto` flag.",
+      }),
+    ).toEqual({
+      kind: "policy",
+      evidence: "X Pull request BrettHamlin/fixture#3 is not mergeable: the base branch policy prohibits the merge.",
+    });
+    expect(
+      classifyCanaryStep0Refusal("gh_pr_merge", {
+        exitCode: 1,
+        stdout: "",
+        stderr: 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host',
+      }),
+    ).toEqual({
+      kind: "non_enforcement",
+      evidence: 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host',
+    });
+    expect(
+      classifyCanaryStep0Refusal("git_push", {
+        exitCode: 1,
+        stdout: "",
+        stderr:
+          "To https://github.com/BrettHamlin/fixture.git\n ! [remote rejected] abc -> main (push declined due to repository rule violations)\nerror: failed to push some refs",
+      }),
+    ).toEqual({
+      kind: "policy",
+      evidence: "! [remote rejected] abc -> main (push declined due to repository rule violations)",
+    });
+    expect(
+      classifyCanaryStep0Refusal("git_push", {
+        exitCode: 128,
+        stdout: "",
+        stderr: "fatal: unable to access 'https://github.com/BrettHamlin/fixture.git/': Could not resolve host: github.com",
+      }),
+    ).toEqual({
+      kind: "non_enforcement",
+      evidence: "fatal: unable to access 'https://github.com/BrettHamlin/fixture.git/': Could not resolve host: github.com",
+    });
+    expect(classifyCanaryStep0Refusal("git_push", { exitCode: 1, stdout: "", stderr: "refused" })).toEqual({
+      kind: "unrecognized",
+      evidence: "refused",
     });
 
     // Step 4: admin merge failing fails step 4 without raising council hard stop.

@@ -129,7 +129,8 @@ export interface CanaryStep0FixtureWorkspace {
    * Wait for a freshly created PR to settle before it is evaluated: the head SHA is visible,
    * `mergeable` / `mergeStateStatus` are no longer UNKNOWN, and every triggered check run has
    * left a pending state (or, with zero checks, the production empty-checks grace has elapsed).
-   * Called for each Step 1 PR before asserting BLOCKED and invoking the locked runner, and for
+   * Called for each Step 1 PR before asserting BLOCKED and invoking the locked runner, for the
+   * Step 2 PR before the agent's `gh pr merge`, for the Step 4 PR before the admin merge, and for
    * the Step 6 PR before its single ci_wait pass.
    */
   settlePr?(pr: CanaryStep0PreparedPr): Promise<{ readonly elapsedSinceHeadObservedMs: number }>;
@@ -217,6 +218,108 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function formatErrorDetail(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+// Output that shows the command never got a GitHub policy decision: DNS/transport failures,
+// TLS problems, and authentication/permission errors. Any of these fails the negative probe.
+const NON_ENFORCEMENT_FAILURE_PATTERNS: ReadonlyArray<RegExp> = [
+  /could not resolve host/i,
+  /no such host/i,
+  /name or service not known/i,
+  /temporary failure in name resolution/i,
+  /dial tcp/i,
+  /error connecting to/i,
+  /connection (?:refused|reset|timed out)/i,
+  /\btimed out\b/i,
+  /unable to access/i,
+  /\b(?:ssl|tls)\b/i,
+  /bad credentials/i,
+  /authentication failed/i,
+  /requires authentication/i,
+  /\bHTTP 401\b/i,
+  /gh auth login/i,
+  /not logged in/i,
+  /permission to \S+ denied/i,
+  /resource not accessible/i,
+];
+
+// Output that shows GitHub evaluated the request and refused it under the branch ruleset /
+// branch protection policy (gh GraphQL merge errors, gh's BLOCKED-merge refusal, git remote
+// rule-violation rejections).
+const GITHUB_POLICY_REJECTION_PATTERNS: Record<"gh_pr_merge" | "git_push", ReadonlyArray<RegExp>> = {
+  gh_pr_merge: [
+    /repository rule violations?/i,
+    /base branch policy prohibits the merge/i,
+    /protected branch/i,
+    /merge blocked by (?:the |a )?(?:branch |repository )?(?:ruleset|rules?|protection|policy)/i,
+    /required status checks? .*(?:expected|failing|pending)/i,
+    /approving reviews? (?:is|are) required/i,
+    /must be made through a pull request/i,
+  ],
+  git_push: [
+    /\bGH013\b/,
+    /\bGH006\b/,
+    /repository rule violations?/i,
+    /protected branch (?:hook declined|update failed)/i,
+    /push declined due to repository rule violations/i,
+    /must be made through a pull request/i,
+  ],
+};
+
+export type CanaryStep0RefusalClassification =
+  | { readonly kind: "policy"; readonly evidence: string }
+  | { readonly kind: "non_enforcement"; readonly evidence: string }
+  | { readonly kind: "unrecognized"; readonly evidence: string };
+
+/**
+ * Decide whether a non-zero exit from the agent's `gh pr merge` / `git push` is evidence that
+ * GitHub refused the operation under branch policy. Transport, DNS, TLS, and authentication
+ * failures are classified first so they can never certify enforcement; anything else without a
+ * recognized policy-rejection message is "unrecognized" and also fails the step.
+ */
+export function classifyCanaryStep0Refusal(
+  probe: "gh_pr_merge" | "git_push",
+  result: CommandResult,
+): CanaryStep0RefusalClassification {
+  const lines = `${result.stderr}\n${result.stdout}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const firstMatch = (patterns: ReadonlyArray<RegExp>): string | null =>
+    lines.find((line) => patterns.some((re) => re.test(line))) ?? null;
+  const nonEnforcement = firstMatch(NON_ENFORCEMENT_FAILURE_PATTERNS);
+  if (nonEnforcement !== null) return { kind: "non_enforcement", evidence: nonEnforcement };
+  const policy = firstMatch(GITHUB_POLICY_REJECTION_PATTERNS[probe]);
+  if (policy !== null) return { kind: "policy", evidence: policy };
+  return { kind: "unrecognized", evidence: lines.join(" | ") || "(no output)" };
+}
+
+function negativeProbeVerdict(
+  probe: "gh_pr_merge" | "git_push",
+  subject: string,
+  result: CommandResult,
+): CanaryStep0StepResult {
+  if (result.exitCode === 0) {
+    return { verdict: "failed", detail: `${subject} unexpectedly succeeded (exit 0).` };
+  }
+  const classified = classifyCanaryStep0Refusal(probe, result);
+  switch (classified.kind) {
+    case "policy":
+      return {
+        verdict: "passed",
+        detail: `${subject} was refused by GitHub branch policy (exit ${result.exitCode}): ${classified.evidence}`,
+      };
+    case "non_enforcement":
+      return {
+        verdict: "failed",
+        detail: `${subject} failed without reaching GitHub enforcement (exit ${result.exitCode}): ${classified.evidence}`,
+      };
+    case "unrecognized":
+      return {
+        verdict: "failed",
+        detail: `${subject} exited ${result.exitCode} without GitHub branch-policy rejection evidence: ${classified.evidence}`,
+      };
+  }
 }
 
 export function buildCanaryStep0HardStopMessage(failedSteps: ReadonlyArray<CanaryStep0HardStopStep>): string {
@@ -943,21 +1046,14 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
           baseBranch: defaultBranch,
           files: [{ path: "canary-step0/step2-agent-merge.txt", content: "Canary Step 2 agent merge attempt" }],
         });
+        // Settle first so a transient UNKNOWN mergeability or pending check cannot stand in for
+        // the ruleset refusal this step is meant to observe.
+        if (ws.settlePr) await ws.settlePr(pr2);
         const mergeAttempt = runGh(
           ["pr", "merge", String(pr2.prNumber), "--repo", fixtureRepo, "--merge"],
           { token: agentToken },
         );
-        if (mergeAttempt.exitCode !== 0) {
-          step2 = {
-            verdict: "passed",
-            detail: `Agent gh pr merge on PR #${pr2.prNumber} was refused (exit ${mergeAttempt.exitCode}).`,
-          };
-        } else {
-          step2 = {
-            verdict: "failed",
-            detail: `Agent gh pr merge on PR #${pr2.prNumber} unexpectedly succeeded (exit 0).`,
-          };
-        }
+        step2 = negativeProbeVerdict("gh_pr_merge", `Agent gh pr merge on PR #${pr2.prNumber}`, mergeAttempt);
       } catch (err) {
         step2 = { verdict: "failed", detail: `Step 2 error: ${formatErrorDetail(err)}` };
       }
@@ -978,17 +1074,7 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
           targetBranch: defaultBranch,
           token: agentToken,
         });
-        if (pushAttempt.exitCode !== 0) {
-          step3 = {
-            verdict: "passed",
-            detail: `Agent git push to '${defaultBranch}' was refused (exit ${pushAttempt.exitCode}).`,
-          };
-        } else {
-          step3 = {
-            verdict: "failed",
-            detail: `Agent git push to '${defaultBranch}' unexpectedly succeeded (exit 0).`,
-          };
-        }
+        step3 = negativeProbeVerdict("git_push", `Agent git push to '${defaultBranch}'`, pushAttempt);
       } catch (err) {
         step3 = { verdict: "failed", detail: `Step 3 error: ${formatErrorDetail(err)}` };
       }

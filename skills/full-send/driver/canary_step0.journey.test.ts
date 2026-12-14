@@ -288,7 +288,12 @@ describe("Canary Step 0 suite variant journey", () => {
           }
           if (args[0] === "pr" && args[1] === "merge") {
             trace.push(`gh:pr-merge:${opts.token}`);
-            return { exitCode: 1, stdout: "", stderr: "refused by ruleset" };
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr:
+                "X Pull request BrettHamlin/throwaway-canary#3 is not mergeable: the base branch policy prohibits the merge.",
+            };
           }
           if (args[0] === "api" && args[1] === "-i") {
             const p = args[2] ?? "";
@@ -435,11 +440,16 @@ describe("Canary Step 0 suite variant journey", () => {
       expect(trace.filter((entry) => entry.startsWith("git:push:"))).toEqual([
         `git:push:origin:${shas[0]}:refs/heads/main:ghp_journey_agent_tok`,
       ]);
-      // Each Step 1 PR settles before its locked dispatch and App merge, the Step 4 PR settles before
-      // the admin merge PUT, and the Step 6 PR settles before ci_wait.
+      // Each Step 1 PR settles before its locked dispatch and App merge, the Step 2 PR settles before
+      // the agent's gh pr merge, the Step 4 PR settles before the admin merge PUT, and the Step 6 PR
+      // settles before ci_wait.
       expect(
         trace.filter(
-          (entry) => entry.startsWith("settlePr:") || entry.startsWith("dispatch:") || entry.startsWith("http:PUT-merge:"),
+          (entry) =>
+            entry.startsWith("settlePr:") ||
+            entry.startsWith("dispatch:") ||
+            entry.startsWith("http:PUT-merge:") ||
+            entry.startsWith("gh:pr-merge:"),
         ),
       ).toEqual([
         "settlePr:1",
@@ -448,6 +458,8 @@ describe("Canary Step 0 suite variant journey", () => {
         "settlePr:2",
         "dispatch:2",
         "http:PUT-merge:2:Bearer ghs_journey_app_tok",
+        "settlePr:3",
+        "gh:pr-merge:ghp_journey_agent_tok",
         "settlePr:4",
         "http:PUT-merge:4:Bearer ghp_journey_admin_tok",
         "settlePr:5",
