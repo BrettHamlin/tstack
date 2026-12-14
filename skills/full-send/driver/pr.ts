@@ -536,6 +536,131 @@ export function isPrMergeStateReady(
   return snap.state === "green";
 }
 
+export type CiWaitPollEvaluation =
+  | {
+      readonly kind: "ready";
+      readonly finalSnap: PrChecksSnapshot;
+      readonly policyNote: string;
+    }
+  | {
+      readonly kind: "failed";
+      readonly finalSnap: PrChecksSnapshot;
+      readonly policyNote: string;
+    }
+  | {
+      readonly kind: "base_drift";
+      readonly mergeState: "BEHIND" | "DIRTY";
+      readonly detail: string;
+      readonly policyNote: string;
+    }
+  | {
+      readonly kind: "pending";
+      readonly policyNote: string;
+    };
+
+/**
+ * Shared production single-poll evaluator used by `ci_wait` (`pipeline_stages/ci_merge.ts`)
+ * and Canary Step 0 (`runSingleCiWaitPass`).
+ */
+export function evaluateCiWaitPollSnapshot(opts: {
+  readonly snap: PrChecksSnapshot;
+  readonly checksPolicy: RepoChecksPolicy | undefined;
+  readonly hasPolicyLookup: boolean;
+  readonly lockedRepo: boolean;
+  readonly headSha: string;
+  readonly headObservedAtMs: number | undefined;
+  readonly nowMs: number;
+  readonly emptyChecksGraceMs: number;
+}): CiWaitPollEvaluation {
+  const {
+    snap,
+    checksPolicy,
+    hasPolicyLookup,
+    lockedRepo,
+    headSha,
+    headObservedAtMs,
+    nowMs,
+    emptyChecksGraceMs,
+  } = opts;
+  const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
+  const prReadinessConfirmed = isPrMergeStateReady(snap, {
+    locked: lockedRepo,
+    requiredPolicyResolved: checksPolicy?.requiredPolicyResolved === true,
+    requiredWorkflowCount,
+  });
+  const policyBlocksNonEmptyGreen =
+    hasPolicyLookup &&
+    ((checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0) &&
+      !prReadinessConfirmed);
+  const policyBlocksEmptyPass =
+    hasPolicyLookup &&
+    (checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0);
+  const policyBlocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
+  const policyNote =
+    requiredWorkflowCount > 0
+      ? ` (${requiredWorkflowCount} required org workflow(s) configured)`
+      : policyBlocked
+        ? ` (required-check policy unresolved: ${checksPolicy?.diagnostic ?? "unknown"})`
+        : "";
+
+  if (snap.state === "failed") {
+    return { kind: "failed", finalSnap: snap, policyNote };
+  }
+  if (snap.state === "green") {
+    const blocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
+    if (!blocked) {
+      return { kind: "ready", finalSnap: snap, policyNote };
+    }
+    if (snap.mergeStateStatus === "BEHIND" || snap.mergeStateStatus === "DIRTY") {
+      return { kind: "base_drift", mergeState: snap.mergeStateStatus, detail: snap.summary, policyNote };
+    }
+  }
+  // A required check added to the base after this branch was cut never reports until the branch is updated.
+  if (
+    snap.state === "pending" &&
+    snap.mergeStateStatus === "BEHIND" &&
+    (snap.missingRequiredChecks?.length ?? 0) > 0 &&
+    snap.checks.every((c) => c.status.toUpperCase() === "COMPLETED")
+  ) {
+    return { kind: "base_drift", mergeState: "BEHIND", detail: snap.summary, policyNote };
+  }
+  if (snap.mergeStateStatus === "DIRTY" && snap.checks.length === 0 && snap.state === "pending") {
+    return { kind: "base_drift", mergeState: "DIRTY", detail: snap.summary, policyNote };
+  }
+  if (
+    snap.state === "pending" &&
+    snap.checks.length === 0 &&
+    snap.headObserved === true &&
+    headObservedAtMs !== undefined &&
+    hasPolicyLookup &&
+    checksPolicy?.requiredPolicyResolved === true &&
+    checksPolicy.requiredChecks.length === 0 &&
+    requiredWorkflowCount === 0 &&
+    nowMs - headObservedAtMs >= emptyChecksGraceMs
+  ) {
+    const actionsDetail =
+      checksPolicy.actionsEnabled === false
+        ? "Actions disabled"
+        : checksPolicy.activeWorkflowCount === 0
+          ? "0 active workflows"
+          : `${checksPolicy.activeWorkflowCount ?? "unknown"} active workflow(s)`;
+    return {
+      kind: "ready",
+      policyNote,
+      finalSnap: {
+        ...snap,
+        headSha,
+        state: "green",
+        checks: [],
+        failingChecks: [],
+        headObserved: true,
+        summary: `No status checks configured or reported on ${headSha.slice(0, 12)} after ${emptyChecksGraceMs}ms grace window (0 required checks; ${actionsDetail}).`,
+      },
+    };
+  }
+  return { kind: "pending", policyNote };
+}
+
 export interface SingleCiWaitPassResult {
   readonly ready: boolean;
   readonly policy: RepoChecksPolicy;
@@ -543,9 +668,8 @@ export interface SingleCiWaitPassResult {
 }
 
 /**
- * Executes a single `ci_wait` readiness pass (`getChecksPolicy` + `getCheckRuns` + `isPrMergeStateReady`).
- * Used by Canary Step 0 (Step 6) to verify that App-token policy resolution plus an agent-token
- * check-run pass reach ready on a `BLOCKED` locked-repository pull request.
+ * Executes a single production `ci_wait` readiness pass (`getChecksPolicy` + `getCheckRuns` +
+ * `evaluateCiWaitPollSnapshot` + `isPrMergeStateReady`).
  */
 export async function runSingleCiWaitPass(opts: {
   readonly prClient: PrClient;
@@ -554,6 +678,8 @@ export async function runSingleCiWaitPass(opts: {
   readonly baseBranch: string;
   readonly headSha: string;
   readonly lockedRepo: boolean;
+  readonly elapsedSinceHeadObservedMs?: number;
+  readonly emptyChecksGraceMs?: number;
 }): Promise<SingleCiWaitPassResult> {
   if (!opts.prClient.getChecksPolicy) {
     throw new Error("runSingleCiWaitPass requires prClient.getChecksPolicy.");
@@ -563,25 +689,33 @@ export async function runSingleCiWaitPass(opts: {
     baseBranch: opts.baseBranch,
     headSha: opts.headSha,
   });
-  const snapshot = await opts.prClient.getCheckRuns({
+  const rawSnapshot = await opts.prClient.getCheckRuns({
     repo: opts.repo,
     number: opts.prNumber,
     headSha: opts.headSha,
     requiredChecks: policy.requiredChecks,
   });
+  const elapsedMs = Math.max(0, opts.elapsedSinceHeadObservedMs ?? 0);
+  const evalRes = evaluateCiWaitPollSnapshot({
+    snap: rawSnapshot,
+    checksPolicy: policy,
+    hasPolicyLookup: true,
+    lockedRepo: opts.lockedRepo,
+    headSha: opts.headSha,
+    headObservedAtMs: rawSnapshot.headObserved === true ? 0 : undefined,
+    nowMs: elapsedMs,
+    emptyChecksGraceMs: opts.emptyChecksGraceMs ?? DEFAULT_EMPTY_CHECKS_GRACE_MS,
+  });
+  const effectiveSnap =
+    evalRes.kind === "ready" || evalRes.kind === "failed" ? evalRes.finalSnap : rawSnapshot;
   const requiredWorkflowCount = policy.requiredWorkflowCount ?? 0;
-  const prReadinessConfirmed = isPrMergeStateReady(snapshot, {
+  const prReadinessConfirmed = isPrMergeStateReady(effectiveSnap, {
     locked: opts.lockedRepo,
     requiredPolicyResolved: policy.requiredPolicyResolved === true,
     requiredWorkflowCount,
   });
-  const policyBlocksNonEmptyGreen =
-    (policy.requiredPolicyResolved !== true || requiredWorkflowCount > 0) && !prReadinessConfirmed;
-  const ready =
-    snapshot.state === "green" &&
-    !policyBlocksNonEmptyGreen &&
-    prReadinessConfirmed;
-  return { ready, policy, snapshot };
+  const ready = evalRes.kind === "ready" && prReadinessConfirmed;
+  return { ready, policy, snapshot: effectiveSnap };
 }
 
 export interface PrClient {

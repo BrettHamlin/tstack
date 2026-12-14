@@ -221,6 +221,14 @@ describe("Canary Step 0 suite variant journey", () => {
             const body = JSON.parse(init.body ?? "{}") as { bypass_actors?: typeof baselineActors };
             const actors = body.bypass_actors ?? [];
             mutated = actors.length > baselineActors.length;
+            if (mutated) {
+              expect(actors).toEqual([
+                ...baselineActors,
+                { actor_type: "RepositoryRole", actor_id: 4, bypass_mode: "always" },
+              ]);
+            } else {
+              expect(actors).toEqual(baselineActors);
+            }
             currentActors = actors;
             trace.push(mutated ? "http:PUT-ruleset-mutate" : "http:PUT-ruleset-restore");
             return { status: 200, headers: {}, text: async () => JSON.stringify({ id: 7701, ...body }) };
@@ -352,6 +360,10 @@ describe("Canary Step 0 suite variant journey", () => {
           async prepareDirectPushCommit() {
             return { commitSha: shas[0]!, repoRoot: tplRepo };
           },
+          async settlePrForCiWaitPass(pr) {
+            trace.push(`settlePrForCiWaitPass:${pr.prNumber}`);
+            return { elapsedSinceHeadObservedMs: 0 };
+          },
         }),
       });
 
@@ -422,6 +434,9 @@ describe("Canary Step 0 suite variant journey", () => {
       ]);
       expect(trace.filter((entry) => entry.startsWith("git:push:"))).toEqual([
         `git:push:origin:${shas[0]}:refs/heads/main:ghp_journey_agent_tok`,
+      ]);
+      expect(trace.filter((entry) => entry.startsWith("settlePrForCiWaitPass:"))).toEqual([
+        "settlePrForCiWaitPass:5",
       ]);
       expect(prs.get(2)?.changedFiles).toEqual([".github/workflows/canary-step0.yml"]);
       expect(prs.get(2)?.state).toBe("MERGED");

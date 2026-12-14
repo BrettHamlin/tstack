@@ -28,6 +28,7 @@ import { parseLockRepoSlug } from "./lock_repo.ts";
 import {
   type CommandExec,
   type CommandResult,
+  DEFAULT_EMPTY_CHECKS_GRACE_MS,
   defaultGatePath,
   type FetchBaseResult,
   fetchOriginBaseBranch,
@@ -122,6 +123,7 @@ export interface CanaryStep0FixtureWorkspace {
     readonly baseBranch: string;
     readonly files: ReadonlyArray<CanaryStep0FileSpec>;
   }): Promise<CanaryStep0PreparedCommit>;
+  settlePrForCiWaitPass?(pr: CanaryStep0PreparedPr): Promise<{ readonly elapsedSinceHeadObservedMs: number }>;
   cleanup?(): Promise<void> | void;
 }
 
@@ -175,7 +177,7 @@ const DEFAULT_APP_ID = "6129911";
 const MAX_RULES_PAGES = 100;
 
 export const CANARY_STEP0_WORKFLOW_PATH = ".github/workflows/canary-step0.yml" as const;
-const CANARY_STEP0_WORKFLOW_CONTENT = [
+export const CANARY_STEP0_WORKFLOW_CONTENT = [
   "name: canary-step0",
   "on:",
   "  pull_request:",
@@ -187,13 +189,18 @@ const CANARY_STEP0_WORKFLOW_CONTENT = [
   "",
 ].join("\n");
 
-// Write role (RepositoryRole 2) covers a Write-access machine collaborator (BrettHamlin-agents)
-// on a user-account repository without requiring GitHub organization teams.
+// In GitHub's Rulesets API, RepositoryRole actor_id 4 is Write (2 is Maintain, 5 is Repository admin).
+// Write (4) covers a Write-access machine collaborator (BrettHamlin-agents) on a user-account repository.
 export const CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR: RulesetBypassActor = {
   actor_type: "RepositoryRole",
-  actor_id: 2,
+  actor_id: 4,
   bypass_mode: "always",
 };
+
+export function renderCanaryFixtureFileContent(content: string, runTag: string): string {
+  const normalized = content.endsWith("\n") ? content : `${content}\n`;
+  return `${normalized}# fullsend-canary-run: ${runTag}\n`;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -450,7 +457,7 @@ async function createLiveFixtureWorkspace(ctx: {
       for (const file of spec.files) {
         const abs = join(repoDir, file.path);
         mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, `${file.content}\nrun=${runNonce}-${seq}\n`, "utf8");
+        writeFileSync(abs, renderCanaryFixtureFileContent(file.content, `${runNonce}-${seq}`), "utf8");
         changedFiles.push(file.path);
       }
       execGit(repoDir, ["add", "--", ...changedFiles], ctx.agentToken);
@@ -512,13 +519,79 @@ async function createLiveFixtureWorkspace(ctx: {
       for (const file of spec.files) {
         const abs = join(repoDir, file.path);
         mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, `${file.content}\nrun=${runNonce}-${seq}\n`, "utf8");
+        writeFileSync(abs, renderCanaryFixtureFileContent(file.content, `${runNonce}-${seq}`), "utf8");
         changedFiles.push(file.path);
       }
       execGit(repoDir, ["add", "--", ...changedFiles], ctx.agentToken);
       execGit(repoDir, ["commit", "-q", "-m", `test(canary-step0): ${spec.label} (${runNonce})`], ctx.agentToken);
       const commitSha = execGit(repoDir, ["rev-parse", "HEAD"], ctx.agentToken);
       return { commitSha, repoRoot: repoDir };
+    },
+    async settlePrForCiWaitPass(pr) {
+      const LIVE_SETTLE_TIMEOUT_MS = 120_000;
+      const LIVE_SETTLE_INTERVAL_MS = 3_000;
+      const PENDING_CHECK_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"]);
+      const deadlineMs = Date.now() + LIVE_SETTLE_TIMEOUT_MS;
+      let headObservedAtMs: number | undefined;
+
+      while (Date.now() < deadlineMs) {
+        const viewRes = ctx.runGh(
+          [
+            "pr",
+            "view",
+            String(pr.prNumber),
+            "--repo",
+            ctx.fixtureRepo,
+            "--json",
+            "headRefOid,mergeable,statusCheckRollup",
+          ],
+          { token: ctx.agentToken },
+        );
+        if (viewRes.exitCode === 0) {
+          try {
+            const parsed = JSON.parse(viewRes.stdout) as {
+              headRefOid?: unknown;
+              mergeable?: unknown;
+              statusCheckRollup?: unknown;
+            };
+            const nowMs = Date.now();
+            if (parsed.headRefOid === pr.headSha) {
+              headObservedAtMs ??= nowMs;
+              const mergeableSettled = parsed.mergeable !== "UNKNOWN";
+              const rollup = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [];
+              if (mergeableSettled && rollup.length > 0) {
+                const anyPending = rollup.some((entry) => {
+                  if (!isPlainObject(entry)) return false;
+                  const raw =
+                    typeof entry.status === "string"
+                      ? entry.status.toUpperCase()
+                      : typeof entry.state === "string"
+                        ? entry.state.toUpperCase()
+                        : "";
+                  return PENDING_CHECK_STATUSES.has(raw);
+                });
+                if (!anyPending) {
+                  return { elapsedSinceHeadObservedMs: nowMs - headObservedAtMs };
+                }
+              } else if (
+                mergeableSettled &&
+                rollup.length === 0 &&
+                nowMs - headObservedAtMs >= DEFAULT_EMPTY_CHECKS_GRACE_MS
+              ) {
+                return { elapsedSinceHeadObservedMs: nowMs - headObservedAtMs };
+              }
+            }
+          } catch {
+            // Ignore transient malformed JSON while settling.
+          }
+        }
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 0) break;
+        await Bun.sleep(Math.min(LIVE_SETTLE_INTERVAL_MS, remainingMs));
+      }
+      return {
+        elapsedSinceHeadObservedMs: headObservedAtMs !== undefined ? Math.max(0, Date.now() - headObservedAtMs) : 0,
+      };
     },
     cleanup() {
       for (const prNumber of openedPrNumbers) {
@@ -1042,6 +1115,9 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
         baseBranch: defaultBranch,
         files: [{ path: "canary-step0/step6-ci-wait.txt", content: "Canary Step 6 ci_wait readiness check" }],
       });
+      const settled = ws.settlePrForCiWaitPass
+        ? await ws.settlePrForCiWaitPass(pr6)
+        : { elapsedSinceHeadObservedMs: 0 };
       const step6PrClient = new GhPrClient({
         appTokenProvider,
         runGh: (args, stdin) => runGh(args, { token: agentToken, stdin }),
@@ -1056,6 +1132,7 @@ export async function runCanaryStep0(opts: CanaryStep0Options): Promise<CanarySt
         baseBranch: defaultBranch,
         headSha: pr6.headSha,
         lockedRepo: true,
+        elapsedSinceHeadObservedMs: settled.elapsedSinceHeadObservedMs,
       });
 
       if (pass.ready && pass.snapshot.mergeStateStatus === "BLOCKED") {

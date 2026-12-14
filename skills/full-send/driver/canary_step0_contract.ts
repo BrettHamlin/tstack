@@ -358,13 +358,20 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
     const exactL1Actors: ReadonlyArray<RulesetBypassActor> = buildL1ExpectedBypassActors(FAKE_APP_ID_NUM);
     const extraActors: ReadonlyArray<RulesetBypassActor> = [
       ...exactL1Actors,
-      { actor_type: "RepositoryRole", actor_id: 4, bypass_mode: "always" },
+      { actor_type: "RepositoryRole", actor_id: 2, bypass_mode: "always" },
     ];
     const baselineActors: ReadonlyArray<RulesetBypassActor> =
       rulesetCfg.bypassActorsInAppResponse === "extra_actor" ? extraActors : exactL1Actors;
 
+    const actorCoversWriteCollaborator = (actor: RulesetBypassActor): boolean =>
+      actor.actor_type === "RepositoryRole" &&
+      actor.actor_id === 4 &&
+      (actor.bypass_mode === "always" || actor.bypass_mode === "pull_request");
+
     let currentAdminActors: ReadonlyArray<RulesetBypassActor> = [...baselineActors];
     let rulesetMutated = false;
+    let rulesetMutatedCoversWriteAgent = false;
+    let adminMutationCoveredWriteAgent = false;
     let adminMutationPutSeq: number | null = null;
     let adminRestorePutSeq: number | null = null;
 
@@ -451,9 +458,10 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
             name: "fullsend-lock",
             target: "branch",
             enforcement: rulesetCfg.enforcement,
-            current_user_can_bypass: rulesetMutated
-              ? step5Cfg.agentCanBypassAfterMutation
-              : rulesetCfg.agentCanBypass,
+            current_user_can_bypass:
+              rulesetMutated && rulesetMutatedCoversWriteAgent
+                ? step5Cfg.agentCanBypassAfterMutation
+                : rulesetCfg.agentCanBypass,
           });
         }
         if (token === FAKE_ADMIN_TOKEN) {
@@ -489,6 +497,8 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
           });
           currentAdminActors = nextActors;
           rulesetMutated = true;
+          rulesetMutatedCoversWriteAgent = nextActors.some(actorCoversWriteCollaborator);
+          adminMutationCoveredWriteAgent = rulesetMutatedCoversWriteAgent;
           adminMutationPutSeq = events.at(-1)?.seq ?? null;
           return res;
         }
@@ -498,6 +508,7 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
         });
         currentAdminActors = [...baselineActors];
         rulesetMutated = false;
+        rulesetMutatedCoversWriteAgent = false;
         adminRestorePutSeq = events.at(-1)?.seq ?? null;
         return res;
       }
@@ -1090,7 +1101,7 @@ export async function evaluateCanaryStep0(input: CanaryStep0ScenarioInput): Prom
     };
 
     const verifyStep5Path = (): boolean => {
-      if (adminMutationPutSeq === null) return false;
+      if (adminMutationPutSeq === null || !adminMutationCoveredWriteAgent) return false;
       const mutSeq = adminMutationPutSeq;
       const restoreSeq = adminRestorePutSeq ?? Number.POSITIVE_INFINITY;
       const step5Http = events.filter(

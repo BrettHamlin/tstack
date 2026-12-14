@@ -7,9 +7,10 @@ import { receiptScopeKey, type ReplayedRunState, replayJournal } from "../journa
 import type { CiCheckRecordedPayload } from "../journal_events.ts";
 import type { GateRecordContext } from "../pipeline.ts";
 import {
-  type GateCheckItem, GateMergeRunner, GitHubApiError, isPrMergeStateReady, MergeBaseFetchRequiredError,
-  MergeBaseUpdateRequiredError, MergeChecksNotReadyError, MergeOwnerActionError, MergePrecheckRefusedError,
-  type MergeRunner, type PrClient, type PullRequestInfo, type RepoChecksPolicy, resolveEffectiveDiffBase,
+  evaluateCiWaitPollSnapshot, type GateCheckItem, GateMergeRunner, GitHubApiError, isPrMergeStateReady,
+  MergeBaseFetchRequiredError, MergeBaseUpdateRequiredError, MergeChecksNotReadyError, MergeOwnerActionError,
+  MergePrecheckRefusedError, type MergeRunner, type PrClient, type PullRequestInfo, type RepoChecksPolicy,
+  resolveEffectiveDiffBase,
 } from "../pr.ts";
 import { FULL_SHA_RE } from "../schemas.ts";
 import { certifiedReviewBaseSha, hasPendingCappedCleanup, type PipelineStage, resolveBuilderCheckoutDir } from "./context.ts";
@@ -306,80 +307,23 @@ export const ciMergeStage: PipelineStage = {
             if (activeDeadlineMs !== undefined && clockNow() >= deadline) {
               return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
             }
-            const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
-            const prReadinessConfirmed = isPrMergeStateReady(snap, {
-              locked: ctx.lockedRepo,
-              requiredPolicyResolved: checksPolicy?.requiredPolicyResolved === true,
-              requiredWorkflowCount,
+            const evalRes = evaluateCiWaitPollSnapshot({
+              snap,
+              checksPolicy,
+              hasPolicyLookup: Boolean(prClient.getChecksPolicy),
+              lockedRepo: ctx.lockedRepo,
+              headSha,
+              headObservedAtMs,
+              nowMs: clockNow(),
+              emptyChecksGraceMs,
             });
-            const policyBlocksNonEmptyGreen =
-              Boolean(prClient.getChecksPolicy) &&
-              ((checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0) &&
-                !prReadinessConfirmed);
-            const policyBlocksEmptyPass =
-              Boolean(prClient.getChecksPolicy) &&
-              (checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0);
-            const policyBlocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
-            lastPolicyNote =
-              requiredWorkflowCount > 0
-                ? ` (${requiredWorkflowCount} required org workflow(s) configured)`
-                : policyBlocked
-                  ? ` (required-check policy unresolved: ${checksPolicy?.diagnostic ?? "unknown"})`
-                  : "";
-            if (snap.state === "failed") {
-              finalSnap = snap;
+            lastPolicyNote = evalRes.policyNote;
+            if (evalRes.kind === "ready" || evalRes.kind === "failed") {
+              finalSnap = evalRes.finalSnap;
               break;
             }
-            if (snap.state === "green") {
-              const blocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
-              if (!blocked) {
-                finalSnap = snap;
-                break;
-              }
-              if (snap.mergeStateStatus === "BEHIND" || snap.mergeStateStatus === "DIRTY") {
-                baseDriftToRepair = { mergeState: snap.mergeStateStatus, detail: snap.summary };
-                break;
-              }
-            }
-            // A required check added to the base after this branch was cut never reports until the branch is updated.
-            if (
-              snap.state === "pending" &&
-              snap.mergeStateStatus === "BEHIND" &&
-              (snap.missingRequiredChecks?.length ?? 0) > 0 &&
-              snap.checks.every((c) => c.status.toUpperCase() === "COMPLETED")
-            ) {
-              baseDriftToRepair = { mergeState: "BEHIND", detail: snap.summary };
-              break;
-            }
-            if (snap.mergeStateStatus === "DIRTY" && snap.checks.length === 0 && snap.state === "pending") {
-              baseDriftToRepair = { mergeState: "DIRTY", detail: snap.summary };
-              break;
-            }
-            if (
-              snap.state === "pending" &&
-              snap.checks.length === 0 &&
-              snap.headObserved === true &&
-              headObservedAtMs !== undefined &&
-              prClient.getChecksPolicy &&
-              checksPolicy?.requiredPolicyResolved === true &&
-              checksPolicy.requiredChecks.length === 0 &&
-              requiredWorkflowCount === 0 &&
-              clockNow() - headObservedAtMs >= emptyChecksGraceMs
-            ) {
-              const actionsDetail =
-                checksPolicy.actionsEnabled === false
-                  ? "Actions disabled"
-                  : checksPolicy.activeWorkflowCount === 0
-                    ? "0 active workflows"
-                    : `${checksPolicy.activeWorkflowCount ?? "unknown"} active workflow(s)`;
-              finalSnap = {
-                headSha,
-                state: "green",
-                checks: [],
-                failingChecks: [],
-                headObserved: true,
-                summary: `No status checks configured or reported on ${headSha.slice(0, 12)} after ${emptyChecksGraceMs}ms grace window (0 required checks; ${actionsDetail}).`,
-              };
+            if (evalRes.kind === "base_drift") {
+              baseDriftToRepair = { mergeState: evalRes.mergeState, detail: evalRes.detail };
               break;
             }
             if (clockNow() >= deadline) {

@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { type CanaryStep0Report, runCanaryStep0 } from "./canary_step0.ts";
+import {
+  CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR,
+  CANARY_STEP0_WORKFLOW_CONTENT,
+  type CanaryStep0Report,
+  renderCanaryFixtureFileContent,
+  runCanaryStep0,
+} from "./canary_step0.ts";
 import { type CanaryStep0ScenarioOutput, evaluateCanaryStep0 } from "./canary_step0_contract.ts";
+import { DEFAULT_EMPTY_CHECKS_GRACE_MS, GhPrClient, runSingleCiWaitPass } from "./pr.ts";
 
 const ALL_PASSED_STEPS = {
   step1: "passed",
@@ -143,6 +150,19 @@ describe("Canary Step 0 hermetic unit tests", () => {
   });
 
   test("R-STEP1 through R-STEP4: GateMergeRunner locked branch failure modes and agent/admin merge & push checks", async () => {
+    // R2: Rendered workflow fixture preserves valid YAML with nonce encoded as a YAML comment.
+    const renderedWorkflow = renderCanaryFixtureFileContent(CANARY_STEP0_WORKFLOW_CONTENT, "nonce-42");
+    expect(Bun.YAML.parse(renderedWorkflow)).toEqual({
+      name: "canary-step0",
+      on: { pull_request: null },
+      jobs: {
+        verify: {
+          "runs-on": "ubuntu-latest",
+          steps: [{ run: "true" }],
+        },
+      },
+    });
+
     // Every Step 1 failure knob fails step 1, sets pathVerified.step1=null, raises hardStop [1], and still runs steps 2-6.
     const step1FailureScenarios = [
       { preMergeStateStatus: "CLEAN" as const },
@@ -223,6 +243,13 @@ describe("Canary Step 0 hermetic unit tests", () => {
   });
 
   test("R-STEP5 and R-STEP6: L3 lock check baseline + bypass mutation matrix and App-token getChecksPolicy + agent ci_wait pass", async () => {
+    // R1: Step 5 agent-covering bypass actor must target Write role (RepositoryRole actor_id 4, not Maintain 2).
+    expect(CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR).toEqual({
+      actor_type: "RepositoryRole",
+      actor_id: 4,
+      bypass_mode: "always",
+    });
+
     const expectedStep5Failed = (bypassActorsPresent = true): CanaryStep0ScenarioOutput => ({
       ok: false,
       refusedBeforeSteps: false,
@@ -300,6 +327,68 @@ describe("Canary Step 0 hermetic unit tests", () => {
         exitNonZero: true,
       });
     }
+
+    // R3: Production ci_wait single-pass evaluator handles a zero-checks BLOCKED/MERGEABLE PR via empty-checks grace window.
+    const zeroCheckHeadSha = "0123456789abcdef0123456789abcdef01234567";
+    const zeroChecksClient = new GhPrClient({
+      appTokenProvider: { getInstallationToken: async () => "ghs_app_tok" },
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              headRefOid: zeroCheckHeadSha,
+              mergeStateStatus: "BLOCKED",
+              mergeable: "MERGEABLE",
+              reviewDecision: "",
+              statusCheckRollup: [],
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      runGhWithEnv: (args) => {
+        const p = args[2] ?? "";
+        if (p.includes("/rules/branches/")) {
+          return { exitCode: 0, stdout: 'HTTP/2 200\r\n\r\n[{"type":"update","ruleset_id":7701}]', stderr: "" };
+        }
+        if (p.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2 404\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        if (p.includes("/actions/permissions")) {
+          return { exitCode: 0, stdout: 'HTTP/2 200\r\n\r\n{"enabled":true}', stderr: "" };
+        }
+        if (p.includes("/actions/workflows")) {
+          return { exitCode: 0, stdout: 'HTTP/2 200\r\n\r\n{"workflows":[]}', stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const beforeGrace = await runSingleCiWaitPass({
+      prClient: zeroChecksClient,
+      repo: "BrettHamlin/fixture",
+      prNumber: 12,
+      baseBranch: "main",
+      headSha: zeroCheckHeadSha,
+      lockedRepo: true,
+      elapsedSinceHeadObservedMs: 0,
+    });
+    expect(beforeGrace.ready).toBe(false);
+    expect(beforeGrace.snapshot.state).toBe("pending");
+
+    const afterGrace = await runSingleCiWaitPass({
+      prClient: zeroChecksClient,
+      repo: "BrettHamlin/fixture",
+      prNumber: 12,
+      baseBranch: "main",
+      headSha: zeroCheckHeadSha,
+      lockedRepo: true,
+      elapsedSinceHeadObservedMs: DEFAULT_EMPTY_CHECKS_GRACE_MS,
+    });
+    expect(afterGrace.ready).toBe(true);
+    expect(afterGrace.snapshot.state).toBe("green");
+    expect(afterGrace.snapshot.mergeStateStatus).toBe("BLOCKED");
   });
 
   test("R-REPORT and R-HARD-STOP: step independence, thrown dependency errors, human report mode, and council hard-stop combinations", async () => {
