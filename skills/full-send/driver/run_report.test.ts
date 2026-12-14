@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeRun } from "./driver.ts";
 import { runCli } from "./fullsend.ts";
+import type { HttpRequestFn } from "./github_app.ts";
 import { appendJournalEvent, replayJournal, resolveRunPaths } from "./journal.ts";
 import { runPipeline } from "./pipeline.ts";
 import { REPORT_TIMEOUT_MS, sendPreRunRefusedReport } from "./run_report.ts";
@@ -65,6 +66,27 @@ function countReportWarningsInJournal(journalPath: string): number {
   return count;
 }
 
+function makeUnlockedL3Overrides(root: string): {
+  readonly httpRequest: HttpRequestFn;
+  readonly agentTokenResolver: () => string;
+  readonly configPath: string;
+} {
+  return {
+    configPath: join(root, "missing-driver-config.json"),
+    agentTokenResolver: () => "ghp_fake_report_test_token",
+    httpRequest: async (url) => {
+      if (url.includes("/rules/branches/")) {
+        return { status: 200, headers: {}, text: async () => "[]" };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: async () => JSON.stringify({ default_branch: "main", permissions: { admin: false, push: true } }),
+      };
+    },
+  };
+}
+
 describe("fullsend_run_report lifecycle (L4b)", () => {
   test("start, resume, worker, and child run report ordering and originThreadId persistence", async () => {
     const { root, repoDir, stateDir, baseSha } = createTempGitRepo();
@@ -73,6 +95,7 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
       const clock = new FakeReportClock();
       const order: string[] = [];
 
+      const l3 = makeUnlockedL3Overrides(root);
       // 1. start --foreground records originThreadId and sends started synchronously BEFORE runPipeline enters intake
       const startCode = await runCli(
         [
@@ -95,8 +118,10 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
           stateDir,
         ],
         {
+          httpRequest: l3.httpRequest,
+          agentTokenResolver: l3.agentTokenResolver,
           pipeline: {
-            env: { ...process.env, T3CODE_THREAD_ID: "thread-origin-1" },
+            env: { ...process.env, FULLSEND_CONFIG_PATH: l3.configPath, T3CODE_THREAD_ID: "thread-origin-1" },
             reportClock: clock,
             reportOpenClient: async () => {
               const conn = await mcp.openClient();
@@ -532,6 +557,7 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
   test("report failures (unknown_tool, unreachable, timeout) leave outcome unchanged and deduplicate journal warnings", async () => {
     const { root, repoDir, stateDir, baseSha } = createTempGitRepo();
     try {
+      const l3 = makeUnlockedL3Overrides(root);
       // 1. unknown_tool across started + 2 heartbeats + stopped -> outcome unchanged, 1 deduplicated journal warning
       const unknownClock = new FakeReportClock();
       const unknownMcp = makeFakeReportMcp("unknown_tool");
@@ -556,8 +582,10 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
           stateDir,
         ],
         {
+          httpRequest: l3.httpRequest,
+          agentTokenResolver: l3.agentTokenResolver,
           pipeline: {
-            env: { ...process.env, T3CODE_THREAD_ID: "thread-origin-4" },
+            env: { ...process.env, FULLSEND_CONFIG_PATH: l3.configPath, T3CODE_THREAD_ID: "thread-origin-4" },
             reportClock: unknownClock,
             reportOpenClient: unknownMcp.openClient,
             issueFiler: {
@@ -611,8 +639,10 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
           stateDir,
         ],
         {
+          httpRequest: l3.httpRequest,
+          agentTokenResolver: l3.agentTokenResolver,
           pipeline: {
-            env: { ...process.env, T3CODE_THREAD_ID: "thread-origin-4" },
+            env: { ...process.env, FULLSEND_CONFIG_PATH: l3.configPath, T3CODE_THREAD_ID: "thread-origin-4" },
             reportClock: timeoutClock,
             reportOpenClient: timeoutMcp.openClient,
             issueFiler: {
@@ -637,8 +667,9 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
         startDone = true;
         return code;
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let i = 0; i < 20 && timeoutMcp.reports.length === 0; i += 1) {
+        await Promise.resolve();
+      }
       expect(REPORT_TIMEOUT_MS).toBe(10_000);
       expect(startDone).toBe(false);
       await timeoutClock.advance(10_000);
