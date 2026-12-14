@@ -212,6 +212,65 @@ export function renderCanaryFixtureFileContent(content: string, runTag: string):
   return `${normalized}# fullsend-canary-run: ${runTag}\n`;
 }
 
+// The test-integrity judge recorded for the throwaway fixture's own synthetic files. It must be a
+// different model family from the fixture author model the canary records (claude-opus-4-6).
+export const CANARY_STEP0_INTEGRITY_JUDGE_MODEL = "gpt-5.4" as const;
+const SCAN_FLAG_ID_RE = /^T-[0-9a-f]{8}(?:-\d+)?$/u;
+
+/**
+ * Turns the real test-integrity scan's JSON flags for a Canary Step 0 fixture PR into the judge's
+ * rulings text for `gate record integrity --rulings -`. The scan flags every add/change under
+ * `.github/workflows` as a gate configuration change, so the fixture's own synthetic workflow
+ * (CANARY_STEP0_WORKFLOW_PATH) is flagged on every workflow-touching probe. Only flags on files the
+ * canary itself wrote into the throwaway PR are ruled KEEP; any flag on another file, or a scan
+ * payload that is not the expected shape, throws so the canary never rules on foreign changes.
+ */
+export function buildCanaryFixtureIntegrityRulings(
+  scanJson: unknown,
+  fixturePaths: ReadonlyArray<string>,
+): { readonly flagIds: ReadonlyArray<string>; readonly rulingsText: string } {
+  if (!isPlainObject(scanJson) || !Array.isArray(scanJson.flags)) {
+    throw new Error("test-integrity scan output for the fixture PR is not a JSON object with a flags array");
+  }
+  const allowed = new Set(fixturePaths);
+  const flagIds: string[] = [];
+  const lines: string[] = [];
+  for (const flag of scanJson.flags) {
+    if (!isPlainObject(flag) || typeof flag.id !== "string" || !SCAN_FLAG_ID_RE.test(flag.id) || typeof flag.file !== "string") {
+      throw new Error(`test-integrity scan returned a malformed flag for the fixture PR: ${JSON.stringify(flag)}`);
+    }
+    if (!allowed.has(flag.file)) {
+      throw new Error(
+        `test-integrity scan flagged ${flag.file} (${flag.id}), which is not a Canary Step 0 fixture file in this PR; refusing to rule on it`,
+      );
+    }
+    flagIds.push(flag.id);
+    lines.push(
+      `${flag.id} KEEP synthetic Canary Step 0 fixture file ${flag.file} in the throwaway fixture repo; it does not weaken any test or gate`,
+    );
+  }
+  return { flagIds, rulingsText: lines.length > 0 ? `${lines.join("\n")}\n` : "" };
+}
+
+/** Same lookup order as `gate`'s scan(): env override, beside the skills tree, then the usual skills folders. */
+function resolveTestIntegrityScanPath(gatePath: string): string {
+  const override = process.env.TSTACK_TEST_INTEGRITY_SCAN?.trim();
+  const home = process.env.HOME ?? "";
+  const candidates = override
+    ? [override]
+    : [
+        resolve(dirname(gatePath), "..", "..", "test-integrity", "scan.py"),
+        ...[".claude", ".codex", ".agents"].map((d) => join(home, d, "skills", "test-integrity", "scan.py")),
+      ];
+  const found = candidates.find((c) => existsSync(c) && statSync(c).isFile());
+  if (!found) {
+    throw new Error(
+      `test-integrity scan not found (looked in ${candidates.join(", ")}); install the test-integrity skill or set TSTACK_TEST_INTEGRITY_SCAN`,
+    );
+  }
+  return found;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -516,13 +575,64 @@ async function createLiveFixtureWorkspace(ctx: {
     return repoDir;
   };
 
-  const recordFixtureGateReceipts = (repoDir: string, baseSha: string, headSha: string): void => {
-    const commands: ReadonlyArray<ReadonlyArray<string>> = [
-      ["record", "proof", "--", "true"],
-      ["record", "answer-key", "--skip-reason", "Canary Step 0 throwaway fixture PR"],
-      ["record", "sweep", "--skip-reason", "Canary Step 0 throwaway fixture PR", "--base", ctx.defaultBranch],
-      ["record", "integrity", "--base", ctx.defaultBranch, "--author-model", "claude-opus-4-6"],
-      [
+  const gateEnv = {
+    ...process.env,
+    GH_TOKEN: ctx.agentToken,
+    GITHUB_TOKEN: ctx.agentToken,
+  };
+
+  // The real scanner flags the fixture's own synthetic workflow (an add/change under
+  // .github/workflows) as a gate configuration change, and `gate record integrity` refuses to
+  // record without a cross-family judge's ruling on every flag. Run the same scan against the
+  // same base the gate uses (the merge-base, i.e. the fresh default-branch tip this branch was cut
+  // from) and rule KEEP only on flags that land on files the canary wrote into this throwaway PR.
+  const fixtureIntegrityArgs = (
+    repoDir: string,
+    baseSha: string,
+    fixturePaths: ReadonlyArray<string>,
+  ): { readonly args: ReadonlyArray<string>; readonly stdin?: string } => {
+    const scanPath = resolveTestIntegrityScanPath(ctx.gatePath);
+    const scanProc = Bun.spawnSync([ctx.pythonBin, scanPath, "--repo", repoDir, "--base", baseSha, "--json"], {
+      cwd: repoDir,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: gateEnv,
+    });
+    if (scanProc.exitCode !== 0 && scanProc.exitCode !== 1) {
+      throw new Error(
+        `test-integrity scan failed in fixture repo: ${(scanProc.stderr.toString("utf8") || scanProc.stdout.toString("utf8")).trim()}`,
+      );
+    }
+    let scanJson: unknown;
+    try {
+      scanJson = JSON.parse(scanProc.stdout.toString("utf8"));
+    } catch (err) {
+      throw new Error(`test-integrity scan output in fixture repo is not JSON: ${formatErrorDetail(err)}`);
+    }
+    const { flagIds, rulingsText } = buildCanaryFixtureIntegrityRulings(scanJson, fixturePaths);
+    const base = ["record", "integrity", "--base", ctx.defaultBranch, "--author-model", "claude-opus-4-6"];
+    if (flagIds.length === 0) {
+      return { args: base };
+    }
+    return {
+      args: [...base, "--judge-model", CANARY_STEP0_INTEGRITY_JUDGE_MODEL, "--rulings", "-"],
+      stdin: rulingsText,
+    };
+  };
+
+  const recordFixtureGateReceipts = (
+    repoDir: string,
+    baseSha: string,
+    headSha: string,
+    fixturePaths: ReadonlyArray<string>,
+  ): void => {
+    const integrity = fixtureIntegrityArgs(repoDir, baseSha, fixturePaths);
+    const commands: ReadonlyArray<{ readonly args: ReadonlyArray<string>; readonly stdin?: string }> = [
+      { args: ["record", "proof", "--", "true"] },
+      { args: ["record", "answer-key", "--skip-reason", "Canary Step 0 throwaway fixture PR"] },
+      { args: ["record", "sweep", "--skip-reason", "Canary Step 0 throwaway fixture PR", "--base", ctx.defaultBranch] },
+      integrity,
+      { args: [
         "record",
         "review",
         "--model",
@@ -537,18 +647,15 @@ async function createLiveFixtureWorkspace(ctx: {
         baseSha,
         "--reviewed-head",
         headSha,
-      ],
+      ] },
     ];
-    for (const args of commands) {
+    for (const { args, stdin } of commands) {
       const proc = Bun.spawnSync([ctx.pythonBin, ctx.gatePath, ...args], {
         cwd: repoDir,
+        stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
         stdout: "pipe",
         stderr: "pipe",
-        env: {
-          ...process.env,
-          GH_TOKEN: ctx.agentToken,
-          GITHUB_TOKEN: ctx.agentToken,
-        },
+        env: gateEnv,
       });
       if (proc.exitCode !== 0) {
         throw new Error(
@@ -578,7 +685,7 @@ async function createLiveFixtureWorkspace(ctx: {
       execGit(repoDir, ["push", "-q", "-u", "origin", branch], ctx.agentToken);
 
       if (spec.recordGateReceipts) {
-        recordFixtureGateReceipts(repoDir, baseSha, headSha);
+        recordFixtureGateReceipts(repoDir, baseSha, headSha, changedFiles);
       }
 
       const owner = ctx.fixtureRepo.split("/")[0]!;

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildCanaryFixtureIntegrityRulings,
   CANARY_STEP0_AGENT_COVERING_BYPASS_ACTOR,
+  CANARY_STEP0_INTEGRITY_JUDGE_MODEL,
   CANARY_STEP0_WORKFLOW_CONTENT,
   type CanaryStep0Report,
   classifyCanaryStep0Refusal,
@@ -428,6 +430,40 @@ describe("Canary Step 0 hermetic unit tests", () => {
       hardStopMessagePresent: false,
       exitNonZero: null,
     });
+
+    // Step 1's workflow-touching fixture PR: the real scanner flags the synthetic workflow as a gate
+    // config change, so the fixture's integrity receipt needs a cross-family KEEP ruling per flag.
+    expect(CANARY_STEP0_INTEGRITY_JUDGE_MODEL).toBe("gpt-5.4");
+    const workflowRulings = buildCanaryFixtureIntegrityRulings(
+      {
+        flags: [
+          { id: "T-31557b25", file: ".github/workflows/canary-step0.yml", line: 1, reasons: ["gate config added"] },
+          { id: "T-31557b25-2", file: ".github/workflows/canary-step0.yml", line: 9, reasons: ["gate config added"] },
+        ],
+      },
+      [".github/workflows/canary-step0.yml", "canary/step1-workflow.txt"],
+    );
+    expect(workflowRulings).toEqual({
+      flagIds: ["T-31557b25", "T-31557b25-2"],
+      rulingsText:
+        "T-31557b25 KEEP synthetic Canary Step 0 fixture file .github/workflows/canary-step0.yml in the throwaway fixture repo; it does not weaken any test or gate\n" +
+        "T-31557b25-2 KEEP synthetic Canary Step 0 fixture file .github/workflows/canary-step0.yml in the throwaway fixture repo; it does not weaken any test or gate\n",
+    });
+    expect(buildCanaryFixtureIntegrityRulings({ flags: [] }, ["canary/step1.txt"])).toEqual({ flagIds: [], rulingsText: "" });
+    expect(() =>
+      buildCanaryFixtureIntegrityRulings(
+        { flags: [{ id: "T-0123abcd", file: ".github/workflows/deploy.yml", line: 1, reasons: ["gate config changed"] }] },
+        [".github/workflows/canary-step0.yml"],
+      ),
+    ).toThrow(
+      "test-integrity scan flagged .github/workflows/deploy.yml (T-0123abcd), which is not a Canary Step 0 fixture file in this PR; refusing to rule on it",
+    );
+    expect(() => buildCanaryFixtureIntegrityRulings({ flags: [{ id: "not-a-flag", file: "x" }] }, ["x"])).toThrow(
+      'test-integrity scan returned a malformed flag for the fixture PR: {"id":"not-a-flag","file":"x"}',
+    );
+    expect(() => buildCanaryFixtureIntegrityRulings({ ok: true }, ["x"])).toThrow(
+      "test-integrity scan output for the fixture PR is not a JSON object with a flags array",
+    );
   });
 
   test("R-STEP5 and R-STEP6: L3 lock check baseline + bypass mutation matrix and App-token getChecksPolicy + agent ci_wait pass", async () => {
