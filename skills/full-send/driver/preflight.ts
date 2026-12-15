@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { loadDriverConfig } from "./config.ts";
 import { GRAPH_SLOTS, type SlotName } from "./graph.ts";
 import { sha256Bytes } from "./journal.ts";
 import {
@@ -12,6 +13,7 @@ import {
   validateLockCapabilities,
   validateLockFile,
 } from "./lock.ts";
+import { applyProviderAliases } from "./provider_alias.ts";
 import { resolveInitialEpoch0Lock, RouteFailoverStopError } from "./routing.ts";
 import {
   authenticateHeadless,
@@ -159,6 +161,7 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
   let lock: LockFile | undefined;
   let lockBytes: Buffer | undefined;
   let lockSha256: string | undefined;
+  let rawLockParsed: unknown;
   let stopError: RouteFailoverStopError | undefined;
 
   if (dynamicRequested && !opts.fromRunSnapshot && !hasExplicitNonDefaultLock) {
@@ -170,6 +173,7 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
       const raw = readLockFileRaw(lockPath);
       lockBytes = raw.lockBytes;
       lockSha256 = raw.lockSha256;
+      rawLockParsed = raw.parsed;
       const staticCheck = validateLockFile(raw.parsed);
       if (!staticCheck.ok) {
         errors.push(...staticCheck.errors);
@@ -289,6 +293,32 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
             errors.push(
               `Dynamic model resolution failed: ${resolveErr instanceof Error ? resolveErr.message : String(resolveErr)}`,
             );
+          }
+        }
+      }
+      if (capabilities && lock && lock.version === 1 && !opts.fromRunSnapshot && rawLockParsed !== undefined) {
+        // Translate roles on a disabled provider to the configured alias provider (same model) before
+        // the run snapshot is written, so resume reads the translated lock and its digest stays stable.
+        let aliases;
+        try {
+          aliases = loadDriverConfig(env).providerAliases;
+        } catch (cfgErr) {
+          errors.push(cfgErr instanceof Error ? cfgErr.message : String(cfgErr));
+        }
+        const aliased = applyProviderAliases(rawLockParsed, aliases, capabilities);
+        if (aliased.changes.length > 0) {
+          const recheck = validateLockFile(aliased.parsed);
+          if (!recheck.ok) {
+            errors.push(...recheck.errors.map((e) => `After provider alias: ${e}`));
+          } else {
+            lock = recheck.lock;
+            lockBytes = Buffer.from(`${JSON.stringify(aliased.parsed, null, 2)}\n`, "utf8");
+            lockSha256 = sha256Bytes(lockBytes);
+            for (const c of aliased.changes) {
+              warnings.push(
+                `Provider alias: ${c.role} ${c.from.provider}/${c.from.model} -> ${c.to.provider}/${c.to.model} (original provider is disabled).`,
+              );
+            }
           }
         }
       }
