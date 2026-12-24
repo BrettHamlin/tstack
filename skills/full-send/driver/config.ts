@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { parseProviderAliases, type ProviderAliases } from "./provider_alias.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 
 export interface GitHubAppConfig {
@@ -13,6 +14,8 @@ export interface DriverConfig {
   readonly configPath: string;
   readonly lockedRepos: ReadonlyArray<string>;
   readonly githubApp?: GitHubAppConfig;
+  /** Local provider aliases for lock roles whose provider is disabled on this T3 server. */
+  readonly providerAliases?: ProviderAliases;
 }
 
 export class DriverConfigError extends Error {
@@ -63,6 +66,7 @@ export function loadDriverConfig(env: Record<string, string | undefined> = proce
   const configPath = resolveDriverConfigPath(env);
   let lockedRepos: string[] = [];
   let fileApp: GitHubAppConfig | undefined;
+  let providerAliases: ProviderAliases | undefined;
 
   if (existsSync(configPath)) {
     let rawText: string;
@@ -110,6 +114,14 @@ export function loadDriverConfig(env: Record<string, string | undefined> = proce
       }
     }
 
+    if ("providerAliases" in parsed && parsed.providerAliases !== undefined) {
+      try {
+        providerAliases = parseProviderAliases(parsed.providerAliases, `Invalid driver config at '${configPath}'`);
+      } catch (err) {
+        throw new DriverConfigError(err instanceof Error ? err.message : String(err), configPath);
+      }
+    }
+
     if ("githubApp" in parsed && parsed.githubApp !== undefined) {
       if (!isPlainObject(parsed.githubApp)) {
         throw new DriverConfigError(
@@ -151,6 +163,7 @@ export function loadDriverConfig(env: Record<string, string | undefined> = proce
     configPath,
     lockedRepos,
     ...(githubApp ? { githubApp } : {}),
+    ...(providerAliases ? { providerAliases } : {}),
   };
 }
 
