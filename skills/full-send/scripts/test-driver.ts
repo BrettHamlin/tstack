@@ -124,16 +124,16 @@ if (opts.list || chosen.files.length === 0) {
 
 const scratch = mkdtempSync(join(tmpdir(), "drv-"));
 const running = new Set<number>();
-const cleanup = () => rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+process.on("exit", () => {
+  for (const pid of running) killTree(pid);
+  try {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // A process that left its group may still be writing there.
+  }
+});
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
-  process.on(signal, () => {
-    for (const pid of running) killTree(pid);
-    try {
-      cleanup();
-    } finally {
-      process.exit(code);
-    }
-  });
+  process.on(signal, () => process.exit(code));
 }
 
 const started = Date.now();
@@ -171,18 +171,12 @@ async function runFile(file: string, index: number): Promise<void> {
   verdicts.set(file, verdict);
   const seconds = ((Date.now() - begun) / 1000).toFixed(1);
   await Bun.write(Bun.stdout, `\n=== ${file}\n${output.trim()}\n=== ${file}: ${verdict} (${total} tests, ${seconds}s)\n`);
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-  } catch {
-    // A process that left the group may still be writing there.
-  }
 }
 
 const queue = [...chosen.files.entries()];
 await Promise.all(Array.from({ length: jobs }, async () => {
   for (let next = queue.shift(); next; next = queue.shift()) await runFile(next[1], next[0]);
 }));
-cleanup();
 
 const failures = chosen.files.filter((file) => verdicts.get(file) !== "ok");
 const wall = ((Date.now() - started) / 1000).toFixed(1);
