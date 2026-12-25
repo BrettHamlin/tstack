@@ -22,10 +22,10 @@ const scan = (pattern: string) => [...new Bun.Glob(DRIVER + pattern).scanSync(RO
 // The names `bun test <dir>` discovers.
 const discover = () => scan("**/*{.,_}{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}");
 
-/** Driver sources a file imports, names as a bare `"t3.ts"`, or starts through scripts/fullsend. */
+/** Driver sources a file imports, joins to DRIVER_DIR, or starts through scripts/fullsend. */
 function reads(file: string, sources: ReadonlySet<string>): string[] {
   const text = readFileSync(join(ROOT, file), "utf8");
-  const paths = [...text.matchAll(/["'`](\.{1,2}\/[^"'`\n]+|[\w-]+\.ts)["'`]/gu)]
+  const paths = [...text.matchAll(/["'`](\.{1,2}\/[^"'`\n]+|(?<=DRIVER_DIR, ["'`])[\w-]+\.ts)["'`]/gu)]
     .map((m) => (m[1]!.startsWith(".") ? join(dirname(file), m[1]!) : DRIVER + m[1]!))
     .flatMap((path) => [path, `${path}.ts`]);
   if (/["'`]fullsend["'`]/u.test(text)) paths.push(`${DRIVER}fullsend.ts`);
