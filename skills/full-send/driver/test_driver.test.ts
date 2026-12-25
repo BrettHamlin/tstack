@@ -33,9 +33,17 @@ test("a file blocked in a synchronous child is killed at the limit with its chil
     const output = await new Response(proc.stdout).text();
     expect(await proc.exited).toBe(1);
     expect(output).toContain("about to hang");
-    expect(output).toContain(`FAILED ${join(dir, "hang.test.ts")}: timed out after 8s`);
-    expect(output).toContain(`FAILED ${join(dir, "empty.test.ts")}: ran no tests`);
-    expect(output).toContain(`=== ${join(dir, "good.test.ts")}: ok (1 tests`);
+    const lines = output.replaceAll(`${dir}/`, "").replace(/\d+\.\ds\b/gu, "Ns").trimEnd().split("\n");
+    expect(lines.filter((line) => /^=== .*: /u.test(line)).sort()).toEqual([
+      "=== empty.test.ts: ran no tests (0 tests, Ns)",
+      "=== good.test.ts: ok (1 tests, Ns)",
+      "=== hang.test.ts: timed out after 8s (0 tests, Ns)",
+    ]);
+    expect(lines.slice(lines.indexOf("1 tests, 3 files, 2 failed, Ns"))).toEqual([
+      "1 tests, 3 files, 2 failed, Ns",
+      "FAILED hang.test.ts: timed out after 8s",
+      "FAILED empty.test.ts: ran no tests",
+    ]);
     const pid = Number(readFileSync(pidFile, "utf8"));
     for (let i = 0; i < 100 && isAlive(pid); i += 1) await Bun.sleep(50);
     expect(isAlive(pid)).toBe(false);
