@@ -42,6 +42,11 @@ const REAL_NODE = (() => {
   return p || "node";
 })();
 
+// A slow install outlasts the shim's limit, so charging it to the shim would fail the case. The limit still
+// leaves a busy machine seconds to start Node.
+const SHORT_SHIM_TIMEOUT_MS = 5_000;
+const SLOW_INSTALL_SECONDS = 6;
+
 type Op =
   | "constants"
   | "provision"
@@ -718,7 +723,7 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
     layout,
     installMode,
     nodeMode,
-    slowSeconds: 0.6,
+    slowSeconds: SLOW_INSTALL_SECONDS,
     shimMode,
     feedbackMode: op === "feedback" ? (input.feedbackMode ?? "complete") : undefined,
   });
@@ -846,7 +851,7 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
       mkdirSync(workRoot, { recursive: true, mode: 0o700 });
       const fixtureInputs = input.fixtureInputs ?? [{ n: 1 }];
       const fixtures = fixtureInputs.map((inp, idx) => ({ layer: "unit", rule: `R${idx}`, input: inp }));
-      const shimTimeoutMs = installMode === "slow" || shimMode === "hang" ? 300 : 10_000;
+      const shimTimeoutMs = installMode === "slow" || shimMode === "hang" ? SHORT_SHIM_TIMEOUT_MS : 10_000;
       const res = await verifyRunnerShimOnCommit({
         repoRoot: fx.repoDir,
         commitSha,
