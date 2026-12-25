@@ -43,9 +43,9 @@ const REAL_NODE = (() => {
 })();
 
 // A slow install outlasts the shim's limit, so charging it to the shim would fail the case. The shim must
-// answer in that case, so the limit leaves a busy machine seconds to start Node.
-const SLOW_INSTALL_SECONDS = 4;
-const SLOW_INSTALL_SHIM_TIMEOUT_MS = 3_000;
+// answer in that case, so the limit leaves a busy machine time to start Node.
+const SLOW_INSTALL_SECONDS = 1.8;
+const SLOW_INSTALL_SHIM_TIMEOUT_MS = 1_500;
 
 type Op =
   | "constants"

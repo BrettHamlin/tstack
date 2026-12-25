@@ -157,7 +157,7 @@ describe("P1 provisioning primitives, typed shim checks, and base checkout", () 
       directoryExists: true,
       probeProcessesAliveAfterSettlement: 0,
     });
-  }, 20_000);
+  });
 
   test("ensureProvisionedBaseCheckout reuse, rebuild triggers, failure cleanup, and non-starter no-op", async () => {
     const [starterLifecycle, nonStarter] = await Promise.all([
