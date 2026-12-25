@@ -9,27 +9,27 @@
 // --limit     wall-clock limit per file; --timeout is bun's own limit per test
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const SKILL = "skills/full-send/";
 const DRIVER = `${SKILL}driver/`;
+const CONTRACT_TEST = `${DRIVER}t3_contract.test.ts`;
 const RUNNER = `${SKILL}scripts/test-driver.ts`;
 
 const scan = (pattern: string) => [...new Bun.Glob(DRIVER + pattern).scanSync(ROOT)].sort();
 // The names `bun test <dir>` discovers.
 const discover = () => scan("**/*{.,_}{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}");
 
-/** Driver sources a file imports, names in a string (`join(DIR, "t3.ts")`), or starts through scripts/fullsend. */
-function reads(file: string, sources: ReadonlyArray<string>): string[] {
+/** Driver sources a file imports, names as a bare `"t3.ts"`, or starts through scripts/fullsend. */
+function reads(file: string, sources: ReadonlySet<string>): string[] {
   const text = readFileSync(join(ROOT, file), "utf8");
-  // t3_contract.test.ts scans every driver source for the tools it calls.
-  if (text.includes("readdirSync(DRIVER_DIR)")) return [...sources];
-  const names = new Set([...text.matchAll(/([\w.-]+\.ts)["'`]/gu)].map((m) => m[1]!));
-  for (const m of text.matchAll(/["'`]\.{1,2}\/(?:[^"'`\n]*\/)?([\w.-]+)["'`]/gu)) names.add(`${m[1]}.ts`);
-  if (/["'`]fullsend["'`]/u.test(text)) names.add("fullsend.ts");
-  return sources.filter((s) => names.has(basename(s)));
+  const paths = [...text.matchAll(/["'`](\.{1,2}\/[^"'`\n]+|[\w-]+\.ts)["'`]/gu)]
+    .map((m) => (m[1]!.startsWith(".") ? join(dirname(file), m[1]!) : DRIVER + m[1]!))
+    .flatMap((path) => [path, `${path}.ts`]);
+  if (/["'`]fullsend["'`]/u.test(text)) paths.push(`${DRIVER}fullsend.ts`);
+  return paths.filter((path) => sources.has(path));
 }
 
 function affected(base: string): { files: string[]; why: string } {
@@ -48,8 +48,8 @@ function affected(base: string): { files: string[]; why: string } {
   }
   const changed = [...new Set(`${tracked}${staged}${untracked}`.split("\0").filter(Boolean))];
 
-  const sources = scan("**/*.ts");
-  const edges = new Map(sources.map((s) => [s, reads(s, sources)]));
+  const sources = new Set(scan("**/*.ts"));
+  const edges = new Map([...sources].map((s) => [s, reads(s, sources)]));
   const reach = new Map(all.map((test) => {
     const seen = new Set([test]);
     for (const file of seen) for (const next of edges.get(file) ?? []) seen.add(next);
@@ -63,6 +63,8 @@ function affected(base: string): { files: string[]; why: string } {
     const hits = file === RUNNER ? [] : all.filter((test) => reach.get(test)!.has(file));
     if (hits.length === 0) return { files: all, why: `all: ${file} is not in any test's import graph` };
     for (const hit of hits) files.add(hit);
+    // It scans the source of every top-level driver file.
+    if (dirname(file) + "/" === DRIVER && all.includes(CONTRACT_TEST)) files.add(CONTRACT_TEST);
   }
   return { files: [...files].sort(), why: `${files.size} of ${all.length}, for ${changed.length} changed file(s)` };
 }
