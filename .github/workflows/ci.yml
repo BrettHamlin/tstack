@@ -45,8 +45,10 @@ jobs:
           echo "$KEYTOOL_SHA256  $RUNNER_TEMP/keytool.py" | sha256sum -c -
           echo "TSTACK_ANSWER_KEY_TOOL=$RUNNER_TEMP/keytool.py" >> "$GITHUB_ENV"
       - name: Gate unit tests
+        timeout-minutes: 7
         run: python3 -m unittest discover -s tests -v
       - name: Planted shortcuts
+        timeout-minutes: 3
         run: python3 skills/full-send/selftest.py
 
   driver-contract:
@@ -58,6 +60,7 @@ jobs:
         with:
           bun-version: "1.4.5"
       - name: T3 MCP contract tests
+        timeout-minutes: 1
         run: bun test skills/full-send/driver/t3_contract.test.ts
 
   driver-typecheck:
@@ -94,8 +97,9 @@ jobs:
             "https://raw.githubusercontent.com/BrettHamlin/b-stack/$KEYTOOL_COMMIT/skills/answer-key/keytool.py"
           echo "$KEYTOOL_SHA256  $RUNNER_TEMP/keytool.py" | sha256sum -c -
           echo "TSTACK_ANSWER_KEY_TOOL=$RUNNER_TEMP/keytool.py" >> "$GITHUB_ENV"
-      - name: Full driver test suite (all 10 test files)
-        run: bun test skills/full-send/driver/
+      - name: Full driver test suite
+        timeout-minutes: 4
+        run: bun run test:driver
 
   driver-canary:
     runs-on: ubuntu-24.04
@@ -119,4 +123,5 @@ jobs:
           echo "$KEYTOOL_SHA256  $RUNNER_TEMP/keytool.py" | sha256sum -c -
           echo "TSTACK_ANSWER_KEY_TOOL=$RUNNER_TEMP/keytool.py" >> "$GITHUB_ENV"
       - name: Tier 1 replay canary (standard + moving_base)
+        timeout-minutes: 1
         run: ./skills/full-send/scripts/replay-canary
