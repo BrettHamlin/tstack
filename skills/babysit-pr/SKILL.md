@@ -123,7 +123,16 @@ explicitly asked not to merge (or `full-stop` is active):
    the last green run touch this PR's files. If behind or conflicted, rebase,
    push, and wait for green again. If only a required human approval is missing,
    unwatch and report that without settling.
-2. **Merge the PR.** When the repository enforces a merge gate (such as
+   **Merge queue exception:** if the base branch has a GitHub merge queue (a
+   `merge_queue` rule in `gh api repos/<owner>/<repo>/rules/branches/<base>`),
+   the queue tests the PR on top of the latest base. Do not update a branch only
+   because it is `BEHIND`, even if `pr-wait` exits 1 for it. Conflicts, drafts,
+   failed checks, reviews and open threads still block.
+2. **Merge the PR.** With a merge queue, the merge command adds the PR to the
+   queue and the PR stays open until the queue's own check passes. Add it once,
+   do not push afterwards (that removes it), keep the watch until it is
+   `MERGED`, and if it is dropped, fix the reported cause before adding it
+   again. When the repository enforces a merge gate (such as
    `full-send`'s `scripts/gate`), merge through it. Otherwise, in T3 Code use
    `pull_request_merge` with `expectedHeadSha` from `pull_request_read` so the
    merge refuses if the head moved; everywhere else use `gh pr merge` (never
