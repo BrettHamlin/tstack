@@ -29,10 +29,26 @@ Do not wait idle. When a result arrives, check its findings against the code
 at once and decide what to fix while the other delegates run. Do not edit
 files while a delegate still reviews the same checkout; use a separate worktree.
 
+## Later rounds
+
+Keep the same three delegates for the whole council, so nobody reads the
+whole change again. In T3 Code, send the next round to each delegate's own
+thread with `t3_thread_send`, without `freshContext`. Elsewhere, use the
+harness's follow-up tool.
+
+Send only what changed: the new head, the command that shows the diff since the
+head they last reviewed, the updated ledger, and the proof status. Point out
+anything in the first brief that no longer holds. Ask them to check the fixes
+and what they touch, then score the whole change again, not just the diff.
+
+Start a new delegate of the same model, with the full brief, only when the old
+one can't continue (it failed, or its thread is gone), the change was largely
+rewritten, or the user asks for fresh reviewers.
+
 ## The brief
 
-Every round's brief comes from [brief_template.md](brief_template.md), and must
-pass [check_brief.py](check_brief.py) before it is sent:
+Round 1's brief, and any new delegate's, comes from
+[brief_template.md](brief_template.md), and must pass [check_brief.py](check_brief.py) before it is sent:
 `python3 check_brief.py brief.md`, adding `--jev` when a TypeSafe key is
 available. The script checks for the required sections, with no ambiguity:
 - intent
@@ -95,13 +111,13 @@ minutes per scored round.
 
 Keep a ledger across rounds, with each finding's id, delegate, severity (as
 re-checked), outcome (fixed / declined: reason / disputed) and the round.
-Every brief after the first includes it, so delegates see what was declined
+Every later round includes it, so delegates see what was declined
 and why, check only open items and changed code, and don't re-raise declined
 nits without new evidence.
 
 For a code review, ask each delegate for a score out of 10.
 Count each full review pass as one round.
-A fresh review after fixes starts a new round.
+Asking the delegates to score again after fixes starts a new round.
 
 ## The bar
 
@@ -109,7 +125,7 @@ The council passes when every delegate scores **9/10 or higher** in the same
 round, unless the user sets a different bar. Scores judge blockers and shoulds
 only. A delegate whose remaining findings are all nits (declined in the ledger)
 should be at the bar; say so in the brief. Keep looping until the bar is met:
-fix blockers and shoulds, prove the fixes, and start a fresh round. Restate the
+fix blockers and shoulds, prove the fixes, and start the next round. Restate the
 bar, and where each delegate stands, after every round.
 
 ## Budget and circuit breaker
@@ -195,8 +211,8 @@ round out of its line. Do not invent a score.
 If the PR is open, edit the description. Do not post a comment for this.
 If there is no PR, put the same results in the final reply only.
 
-If you agree with their recommendations, make the changes and request a fresh
-review after. Overlap proof with review: once the fixes are committed and
+If you agree with their recommendations, make the changes and send them the
+next round. Overlap proof with review: once the fixes are committed and
 pushed, start the next round right away and run the slow proof (full test
 suites, simulators) at the same time, because reviewers only read code. Tell the
 reviewers the proof is running. If the proof then fails, fix it and have the
