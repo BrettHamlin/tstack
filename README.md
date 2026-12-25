@@ -81,7 +81,7 @@ done
 python3 -m unittest discover -s tests
 python3 skills/full-send/selftest.py
 bun run typecheck
-bun test skills/full-send/driver/
+bun run test:driver --affected   # while working; CI runs all of them: bun run test:driver
 ./skills/full-send/scripts/replay-canary
 ```
 

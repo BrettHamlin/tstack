@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "typecheck": "(test -x node_modules/.bin/tsc || bun install --frozen-lockfile --silent) && node_modules/.bin/tsc --noEmit",
-    "test:driver": "bun test skills/full-send/driver/"
+    "test:driver": "bun skills/full-send/scripts/test-driver.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
