@@ -14,7 +14,7 @@ If the user did not explicitly request "full send" in a clear way, do not assume
 When the user triggers `full send`, they grant permission to:
 
 - Run the code-controlled full-send driver (`scripts/fullsend`) from intake through PR filing, CI wait, gate receipt recording, and merge.
-- Merge the PR via `scripts/gate merge --method merge` once every gate receipt and CI check passes (never `--admin`).
+- Merge the PR once every gate receipt and CI check passes: `scripts/gate merge --method merge` for unlocked repos, the driver only for [locked repos](#locked-repositories--driver-config) (never `--admin`).
 - Use the test methods needed for direct proof without asking first (still following repo test rules, fixtures, and gates; never bypassing a system/harness approval prompt).
 
 The grant does **not** cover destructive production/data actions, changing things outside the target repo (beyond run state under `~/.local/state/tstack-fullsend`), closing unrelated PRs, pushing to `upstream`, or resolving ambiguous irreversible decisions without the owner.
@@ -183,9 +183,9 @@ The driver decodes and checks the T3 bearer token's `exp` claim **before** initi
 
 ## Merge Gate (`scripts/gate`) & Standalone Fallback
 
-`skills/full-send/scripts/gate` enforces hash-chained receipts under `<git-common-dir>/tstack-gate/<branch-with-/-replaced-by-__>/receipts.jsonl` tied to the exact head commit and diff fingerprint. Every merge—driven or standalone—must pass `gate check` and merge through `gate merge --repo <owner/repo> --pr <N> --method merge` (never `--admin`).
+`skills/full-send/scripts/gate` enforces hash-chained receipts under `<git-common-dir>/tstack-gate/<branch-with-/-replaced-by-__>/receipts.jsonl` tied to the exact head commit and diff fingerprint. Every merge, driven or standalone, must pass the gate check, and never uses `--admin`. Unlocked repos merge through `gate merge --repo <owner/repo> --pr <N> --method merge`. Locked repos merge only through the driver, because `gate merge` refuses them (see [Locked Repositories](#locked-repositories--driver-config)).
 
-When operating standalone (without `scripts/fullsend`)—or when completing a run that stopped for missing config—record all five receipts on the final commit before `gate check` / `gate merge`:
+When operating standalone (without `scripts/fullsend`)—or when completing a run that stopped for missing config—record receipts 1 to 5 on the final commit before `gate check` / `gate merge`, plus 6 to 8 where they apply:
 
 1. `gate record proof -- <command...>`
 2. `gate record answer-key (--key <file> --runner "<cmd>" --files <paths...> | --grade-mode oracle-grade|old-code-grade ... | --skip-reason "<why>")`
@@ -198,6 +198,7 @@ When operating standalone (without `scripts/fullsend`)—or when completing a ru
    - A driven run's receipt carries `--run-dir <run>` instead (the driver passes it): its ceiling is the run journal's review `hardCapRounds`, and each round past 3 must have had strictly fewer in-scope blockers than the round before.
 6. `gate record bugfix-test --test <path::name|name> [--base <branch>] -- <command...>` — optional: exempts an added bug-fix test from the feature test budget (`S` 1–3 rules: `1 journey + 1 test`; `M` 4–7: `1 + 2`; `L` 8+: `1 + 4`) by mechanically verifying that it **fails on base** (with only the test overlaid onto base production code) and **passes on head**. `gate check` fails when added journeys or non-bugfix tests exceed the budget.
 7. `gate record canary` — required on PRs touching `skills/full-send/driver/`, `skills/full-send/scripts/`, `skills/answer-key/`, or `skills/test-integrity/`. Runs the deterministic Tier 1 replay canary (`skills/full-send/scripts/replay-canary`: fixture repo + local bare remote + real `keytool.py`, `scan.py`, and `scripts/gate` + replayed model turns on recorded T3 capabilities, in both `standard` and `moving_base` variants) and requires both variants to reach `merge_recorded`.
+8. `gate record e2e --run-dir <dir>` — required on PRs touching `skills/full-send/driver/` while `skills/full-send/gate.json` sets `require_e2e_receipt`. `<dir>` is the folder of a real, completed `fullsend` run that merged its PR. The run must use this PR's committed driver code; any later change under `driver/` makes it stale. It is slow, so finish the driver edits first.
 
 ## Shared Enforcement Hook & Harness Installer (L5)
 

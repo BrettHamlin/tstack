@@ -124,7 +124,8 @@ Asking the delegates to score again after fixes starts a new round.
 The council passes when every delegate scores **9/10 or higher** in the same
 round, unless the user sets a different bar. Scores judge blockers and shoulds
 only. A delegate whose remaining findings are all nits (declined in the ledger)
-should be at the bar; say so in the brief. Keep looping until the bar is met:
+should be at the bar; say so in the brief. Keep looping until the bar is met or
+a stop under "Budget and circuit breaker" applies:
 fix blockers and shoulds, prove the fixes, and start the next round. Restate the
 bar, and where each delegate stands, after every round.
 
@@ -213,11 +214,10 @@ If there is no PR, put the same results in the final reply only.
 
 If you agree with their recommendations, make the changes and send them the
 next round. Overlap proof with review: once the fixes are committed and
-pushed, start the next round right away and run the slow proof (full test
+pushed and the quick fix review finds nothing new, start the next round right away and run the slow proof (full test
 suites, simulators) at the same time, because reviewers only read code. Tell the
 reviewers the proof is running. If the proof then fails, fix it and have the
-delegates recheck the fix; don't hold a round for proof the reviewers don't need. Continue this process until all delegates are satisfied with the
-outcome.
+delegates recheck the fix; don't hold a round for proof the reviewers don't need.
 
 Do not let repeated reviews result in scope creep. It is your job to fight to
 keep scope limited. If a round's findings are mostly about one area and
