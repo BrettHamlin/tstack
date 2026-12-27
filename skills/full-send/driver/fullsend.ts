@@ -4,16 +4,19 @@ import { closeSync, constants, existsSync, openSync, readFileSync } from "node:f
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { getRunStatus, initializeRun } from "./driver.ts";
+import type { GitHubAppTokenProvider, HttpRequestFn } from "./github_app.ts";
+import type { AgentTokenResolver, GhAuthTokenFn } from "./github_rest.ts";
 import {
   resolveRunPaths,
   resolveStateDir,
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
+import { runStartLockCheck } from "./lock_check.ts";
 import { type PipelineOptions, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
-import { createRunReporter } from "./run_report.ts";
+import { createRunReporter, sendPreRunRefusedReport } from "./run_report.ts";
 import { resolveBun } from "./t3.ts";
 
 type OptionsConfig = NonNullable<ParseArgsConfig["options"]>;
@@ -194,6 +197,14 @@ function usage(): string {
 
 export interface CliExecutionOverrides {
   readonly pipeline?: Partial<PipelineOptions>;
+  readonly httpRequest?: HttpRequestFn;
+  readonly agentTokenResolver?: AgentTokenResolver;
+  readonly ghAuthToken?: GhAuthTokenFn;
+  readonly appTokenProvider?: GitHubAppTokenProvider;
+  readonly spawnWorker?: typeof spawnDetachedWorker;
+  readonly executeRun?: typeof executeRun;
+  readonly stdoutWrite?: (chunk: string) => void;
+  readonly stderrWrite?: (chunk: string) => void;
 }
 
 function executeRun(
@@ -311,11 +322,14 @@ export async function runCli(
       return 0;
     }
     const asJson = values.json === true;
-    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const cliEnv = overrides?.pipeline?.env ?? process.env;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), cliEnv);
     const lockPath = strOpt(values, "lock");
     const mcpUrl = strOpt(values, "mcp-url");
     const projectId = strOpt(values, "project-id");
     const requestFile = strOpt(values, "request-file");
+    const stdoutWrite = overrides?.stdoutWrite ?? ((chunk: string) => process.stdout.write(chunk));
+    const stderrWrite = overrides?.stderrWrite ?? ((chunk: string) => process.stderr.write(chunk));
 
     if (requestFile !== undefined && positionals.length > 0) {
       throw new Error("Pass either a positional request string or --request-file, not both.");
@@ -339,7 +353,39 @@ export async function runCli(
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
     const { proofCommands, sweepConfig } = parseProofAndSweepOptions(values);
-    const cliEnv = overrides?.pipeline?.env ?? process.env;
+
+    const lockCheck = await runStartLockCheck({
+      cliRepo: strOpt(values, "repo"),
+      repoRoot: strOpt(values, "repo-root"),
+      env: cliEnv,
+      httpRequest: overrides?.httpRequest,
+      agentTokenResolver: overrides?.agentTokenResolver,
+      ghAuthToken: overrides?.ghAuthToken,
+      appTokenProvider: overrides?.appTokenProvider,
+    });
+    if (!lockCheck.ok) {
+      const effectiveMcpUrl = mcpUrl ?? cliEnv.FULLSEND_MCP_URL?.trim();
+      await sendPreRunRefusedReport({
+        question: lockCheck.question,
+        stateDir,
+        env: cliEnv,
+        driverOpts: {
+          ...(overrides?.pipeline ?? {}),
+          ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
+        },
+        clock: overrides?.pipeline?.reportClock,
+        timeoutMs: overrides?.pipeline?.reportTimeoutMs,
+        openClient: overrides?.pipeline?.reportOpenClient,
+        stderrWrite,
+      });
+      if (asJson) {
+        stdoutWrite(`${JSON.stringify({ status: "refused", question: lockCheck.question }, null, 2)}\n`);
+      } else {
+        stderrWrite(`${lockCheck.question}\n`);
+      }
+      return 1;
+    }
+
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
@@ -377,10 +423,10 @@ export async function runCli(
     }
 
     if (detach) {
-      const { pid } = spawnDetachedWorker(init.runId, stateDir, { lockPath, mcpUrl, projectId });
+      const { pid } = (overrides?.spawnWorker ?? spawnDetachedWorker)(init.runId, stateDir, { lockPath, mcpUrl, projectId });
       if (asJson) {
-        console.log(
-          JSON.stringify(
+        stdoutWrite(
+          `${JSON.stringify(
             {
               runId: init.runId,
               pid,
@@ -391,24 +437,24 @@ export async function runCli(
             },
             null,
             2,
-          ),
+          )}\n`,
         );
       } else {
-        console.log(init.runId);
+        stdoutWrite(`${init.runId}\n`);
       }
       return 0;
     }
 
-    const finalState = await executeRun(
+    const finalState = await (overrides?.executeRun ?? executeRun)(
       init.runId,
       stateDir,
       { lockPath, mcpUrl, projectId, reportSeenReasons },
       overrides,
     );
     if (asJson) {
-      console.log(JSON.stringify(getRunStatus(init.runId, stateDir), null, 2));
+      stdoutWrite(`${JSON.stringify(getRunStatus(init.runId, stateDir), null, 2)}\n`);
     } else {
-      console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
+      stdoutWrite(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})\n`);
     }
     return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
